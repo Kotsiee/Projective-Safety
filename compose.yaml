@@ -19,7 +19,7 @@ services:
       - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./gateway/tls:/etc/caddy/tls:ro # production only: the node certificate and key
     networks: [safety_internal, edge]
-    depends_on: [presidio-analyzer, safety-api]
+    depends_on: [presidio-analyzer, presidio-anonymizer, safety-api]
 
   presidio-analyzer:
     <<: *defaults
@@ -28,6 +28,15 @@ services:
       PORT: "3000"
       LOG_LEVEL: WARNING # request text never reaches a log
     mem_limit: 2560m
+    networks: [safety_internal]
+
+  presidio-anonymizer:
+    <<: *defaults
+    image: mcr.microsoft.com/presidio-anonymizer:2.2.362@sha256:a10a12a2a613d13cf29d3ad3641e3258444dd8c90403dd644a0a114c472c2483
+    environment:
+      PORT: "3000"
+      LOG_LEVEL: WARNING # request text never reaches a log
+    mem_limit: 512m
     networks: [safety_internal]
 
   safety-api:

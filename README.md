@@ -12,7 +12,7 @@ The binding design lives in the Projective repo:
 
 | Path | What it is |
 | :-- | :-- |
-| `compose.yaml` | The four services and their networks (EPI §6.1) |
+| `compose.yaml` | The five services and their networks (EPI §6.1) |
 | `gateway/Caddyfile` | The only HTTP surface: bearer check, routing, typed errors |
 | `gateway/tls/` | Production certificate and key (git-ignored; empty in development) |
 | `safety-api/` | FastAPI app, Dockerfile, pinned `requirements.txt` |
@@ -29,6 +29,7 @@ The binding design lives in the Projective repo:
 | `POST /screen/image` | NudeNet + Tesseract OCR | bearer |
 | `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR | bearer |
 | `POST /presidio/analyzer/analyze` | presidio-analyzer `/analyze`, proxied unchanged | bearer |
+| `POST /presidio/anonymizer/anonymize` | presidio-anonymizer `/anonymize`, proxied unchanged | bearer |
 
 Verdict responses carry `{verdict, scores, model, version, ms}`. Errors are a typed
 `{error, message, retryable}` with a non-2xx status, never 200. The Presidio route returns
@@ -48,7 +49,22 @@ Presidio's own shape (offsets and scores, never matched text).
 - Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
 
 The routes are scaffolded in N0: only `/healthz` answers so far. `/scan/file` lands in N2,
-`/screen/*` in N3 and the Presidio recognisers in N4.
+`/screen/*` in N3 and the anonymizer and the Tier 3 corpus in N4.
+
+## Tier 3 (Presidio)
+
+- **The node holds no custom recognisers** (Decision #345 (d)). The app sends Projective's as
+  `ad_hoc_recognizers` on every analyze request, from the same TypeScript source as Tier 2, so the
+  two tiers never drift. Both Presidio services run their stock images.
+- **The corpus** is [`tests/fixtures/pii_corpus.json`](tests/fixtures/pii_corpus.json): the request
+  (entities, threshold and the six recognisers it was tuned with), positive cases with a minimum
+  score each, and negatives that must find nothing. TRUST SN6 ports the recognisers from it; it is
+  re-ported from the main repo's `pii.fixtures.ts` once TRUST P1d writes that file.
+- **Tuning notes.** A context word lifts a score by 0.35 only when it is among the 5 words *before*
+  a match, so a platform named after a handle needs its own pattern. spaCy stop words never count
+  as context, and "call" is one: call-led phone shapes are a pattern, not a context word.
+- `/presidio/analyzer/analyze` answers offsets and scores, never the matched text. Don't send
+  `return_decision_process`: its explanation echoes context words from the text.
 
 ## Run locally
 
@@ -102,8 +118,8 @@ gateway can never run with an empty token.
 | `CLAMD_HOST` | `compose.yaml` | safety-api | clamd's host on the internal network (`clamav`). |
 | `CLAMD_PORT` | `compose.yaml` | safety-api | clamd's TCP port (`3310`). Not published. |
 | `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). |
-| `PORT` | `compose.yaml` | presidio-analyzer | The analyzer's listen port (`3000`). Not published. |
-| `LOG_LEVEL` | `compose.yaml` | presidio-analyzer | `WARNING`, so request text never reaches a log. |
+| `PORT` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | Each one's listen port (`3000`). Not published. |
+| `LOG_LEVEL` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | `WARNING`, so request text never reaches a log. |
 
 ## Data handling
 
@@ -160,9 +176,8 @@ docker compose --env-file .env.safety.example run --rm --no-deps gateway caddy v
   and its `categories` / `text_entities` sit in `scores`.
 - **A bad token gets a typed 401**, not EPI's bare 404, and the token is compared in constant time
   by safety-api through `forward_auth` rather than by Caddy's header matcher.
-- **Only `/presidio/analyzer/analyze`** reaches Presidio, not the whole `/presidio/analyzer/*` tree.
-- **presidio-anonymizer is not deployed yet.** EPI §6.2 calls it optional and it has no route in the
-  contract; N4 adds it with one.
+- **Only `/presidio/analyzer/analyze` and `/presidio/anonymizer/anonymize`** reach Presidio, not
+  the whole `/presidio/*` trees.
 - **The gateway joins an `edge` network.** Docker does not publish ports for a container that is
   only on an `internal` network, so EPI's compose could not be reached from the host. As a result,
   the gateway has outbound access through `edge`, where EPI says "none". Closing that needs a

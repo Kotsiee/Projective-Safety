@@ -1,0 +1,362 @@
+{
+  "source": "Test corpus only (Decision #345 (d)): the app sends these recognisers per request, and TRUST SN6 ports them to TypeScript. Ported 2026-10-30 from Projective.com packages/types/comms/pii.test.ts, TRUST_SAFETY_BUILD_PROMPTS P1d step 1 and EPI §6.2's three recognisers, tuned against presidio-analyzer 2.2.362. Re-port from packages/types/comms/pii.fixtures.ts once TRUST P1d writes it. Texts are post-normalisation (NFKC, zero-width stripped), as the app sends them.",
+  "request": {
+    "language": "en",
+    "score_threshold": 0.35,
+    "entities": [
+      "EMAIL_ADDRESS",
+      "PHONE_NUMBER",
+      "URL",
+      "CREDIT_CARD",
+      "IBAN_CODE",
+      "CRYPTO",
+      "PJ_OBFUSCATED_EMAIL",
+      "PJ_SPELLED_NUMBER",
+      "PJ_PHONE_DIGITS",
+      "PJ_PAYMENT_HANDLE",
+      "PJ_SOCIAL_HANDLE",
+      "PJ_CRYPTO_WALLET"
+    ],
+    "ad_hoc_recognizers": [
+      {
+        "name": "pj_obfuscated_email",
+        "supported_language": "en",
+        "supported_entity": "PJ_OBFUSCATED_EMAIL",
+        "patterns": [
+          {
+            "name": "at-dot",
+            "regex": "\\b(?!(?:me|us|you|him|her|them|it|is|look|find|meet|visit|see|check|out)\\b)[\\w.+-]{2,}(?:\\s*[\\[({]\\s*(?:at|@)\\s*[\\])}]\\s*|\\s+at\\s+|\\s*@\\s*)[\\w-]{2,}(?:\\s*[\\[({]\\s*(?:dot|\\.)\\s*[\\])}]\\s*|\\s+dot\\s+|\\.)(?:com|net|org|io|co|uk|me|de|fr|es|it|nl|info|biz|app|dev|xyz|ru|in|au|ca|us)\\b",
+            "score": 0.6
+          }
+        ],
+        "context": [
+          "email",
+          "mail",
+          "reach",
+          "contact",
+          "write",
+          "address"
+        ]
+      },
+      {
+        "name": "pj_spelled_number",
+        "supported_language": "en",
+        "supported_entity": "PJ_SPELLED_NUMBER",
+        "patterns": [
+          {
+            "name": "seven-plus-words",
+            "regex": "\\b(?:(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)[\\s,.-]*){7,}\\b",
+            "score": 0.65
+          }
+        ],
+        "context": [
+          "text",
+          "whatsapp",
+          "phone",
+          "number",
+          "signal",
+          "telegram",
+          "mobile",
+          "ring"
+        ]
+      },
+      {
+        "name": "pj_phone_digits",
+        "supported_language": "en",
+        "supported_entity": "PJ_PHONE_DIGITS",
+        "patterns": [
+          {
+            "name": "nine-plus-digits",
+            "regex": "(?<![\\w+])(?!\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2})(?!\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4})\\+?\\(?\\d(?:[\\s().\\-_/\\\\|*~]{0,3}\\d){8,14}(?!\\w)",
+            "score": 0.4
+          },
+          {
+            "name": "call-led",
+            "regex": "\\b(?:call|ring|phone)\\s+(?:me\\s+|us\\s+)?(?:on\\s+|at\\s+)?\\+?\\(?\\d(?:[\\s().\\-_/\\\\|*~]{0,3}\\d){8,14}(?!\\w)",
+            "score": 0.75
+          }
+        ],
+        "context": [
+          "text",
+          "phone",
+          "number",
+          "mobile",
+          "cell",
+          "whatsapp",
+          "signal",
+          "telegram",
+          "ring",
+          "contact",
+          "tel",
+          "sms",
+          "reach"
+        ]
+      },
+      {
+        "name": "pj_payment_handle",
+        "supported_language": "en",
+        "supported_entity": "PJ_PAYMENT_HANDLE",
+        "patterns": [
+          {
+            "name": "cashtag",
+            "regex": "(?<![\\w$])\\$[a-z][a-z0-9_]{2,19}\\b",
+            "score": 0.45
+          },
+          {
+            "name": "pay-link",
+            "regex": "\\b(?:paypal\\.me|paypal\\.com/(?:paypalme|donate)|venmo\\.com|cash\\.app|cash\\.me|wise\\.com/pay|revolut\\.me|monzo\\.me|ko-fi\\.com|buymeacoffee\\.com|patreon\\.com)/\\S+",
+            "score": 0.85
+          },
+          {
+            "name": "app-handle",
+            "regex": "\\b(?:venmo|cash\\s?app|zelle|paypal|revolut|monzo|wise)\\s*(?:me\\s+)?(?:at|is|:|=|->)?\\s*[@$][a-z0-9_][a-z0-9_.-]{1,30}",
+            "score": 0.75
+          }
+        ],
+        "context": [
+          "pay",
+          "send",
+          "transfer",
+          "invoice",
+          "outside",
+          "direct",
+          "paid",
+          "payment"
+        ]
+      },
+      {
+        "name": "pj_social_handle",
+        "supported_language": "en",
+        "supported_entity": "PJ_SOCIAL_HANDLE",
+        "patterns": [
+          {
+            "name": "messaging-link",
+            "regex": "\\b(?:wa\\.me|t\\.me|telegram\\.(?:me|dog)|signal\\.me|m\\.me|instagram\\.com|discord\\.gg|snapchat\\.com/add|tiktok\\.com|linktr\\.ee)/\\S+",
+            "score": 0.85
+          },
+          {
+            "name": "contact-me-on",
+            "regex": "\\b(?:contact|reach|find|add|message|msg|text|dm|ping|hit|call|follow|talk\\s+to)\\s+(?:me|us)\\s+(?:up\\s+)?(?:on|at|via|over|through)\\s+(?:whatsapp|telegram|signal|instagram|insta|ig|snapchat|snap|discord|skype|wechat|viber|line|tiktok|facebook|fb|messenger|twitter|x|imessage|linkedin|kik)\\b",
+            "score": 0.65
+          },
+          {
+            "name": "app-then-handle",
+            "regex": "\\b(?:whatsapp|telegram|signal|instagram|insta|ig|snapchat|snap|discord|skype|wechat|viber|tiktok|twitter|kik|line)\\s*(?:id|handle|username|user|name)?\\s*(?:is\\s+@|:\\s*@?|-\\s*@|@)[a-z0-9_][a-z0-9_.-]{2,31}",
+            "score": 0.75
+          },
+          {
+            "name": "handle-then-app",
+            "regex": "(?<![\\w.@])@[a-z0-9_][a-z0-9_.]{2,30}\\s+(?:on|at|via)\\s+(?:whatsapp|telegram|signal|instagram|insta|ig|snapchat|snap|discord|skype|wechat|viber|tiktok|twitter|kik)\\b",
+            "score": 0.75
+          },
+          {
+            "name": "bare-at-handle",
+            "regex": "(?<![\\w.@])@[a-z0-9_][a-z0-9_.]{2,30}\\b",
+            "score": 0.3
+          }
+        ],
+        "context": [
+          "instagram",
+          "insta",
+          "ig",
+          "telegram",
+          "whatsapp",
+          "signal",
+          "snapchat",
+          "snap",
+          "discord",
+          "skype",
+          "tiktok",
+          "twitter",
+          "dm",
+          "follow",
+          "handle"
+        ]
+      },
+      {
+        "name": "pj_crypto_wallet",
+        "supported_language": "en",
+        "supported_entity": "PJ_CRYPTO_WALLET",
+        "patterns": [
+          {
+            "name": "evm",
+            "regex": "\\b0x[a-f0-9]{40}\\b",
+            "score": 0.7
+          },
+          {
+            "name": "tron",
+            "regex": "(?-i:\\bT[1-9A-HJ-NP-Za-km-z]{33}\\b)",
+            "score": 0.5
+          }
+        ],
+        "context": [
+          "eth",
+          "ethereum",
+          "wallet",
+          "usdt",
+          "usdc",
+          "erc20",
+          "trc20",
+          "tron",
+          "send",
+          "address",
+          "crypto",
+          "metamask",
+          "binance"
+        ]
+      }
+    ]
+  },
+  "positive": [
+    {
+      "text": "Reach me on hannah.cole@example.co.uk please",
+      "expect": {
+        "EMAIL_ADDRESS": 0.65
+      }
+    },
+    {
+      "text": "email me, hannah at gmail dot com",
+      "expect": {
+        "PJ_OBFUSCATED_EMAIL": 0.65
+      }
+    },
+    {
+      "text": "hannah [at] gmail [dot] com",
+      "expect": {
+        "PJ_OBFUSCATED_EMAIL": 0.6
+      }
+    },
+    {
+      "text": "write to hannah(at)outlook.com instead",
+      "expect": {
+        "PJ_OBFUSCATED_EMAIL": 0.65
+      }
+    },
+    {
+      "text": "call me on oh seven seven oh oh nine oh oh one two three",
+      "expect": {
+        "PJ_SPELLED_NUMBER": 0.65
+      }
+    },
+    {
+      "text": "Call +44 (0)7700 900-123 today",
+      "expect": {
+        "PJ_PHONE_DIGITS": 0.65
+      }
+    },
+    {
+      "text": "text me 0770/0900/123 tonight",
+      "expect": {
+        "PJ_PHONE_DIGITS": 0.65
+      }
+    },
+    {
+      "text": "my number is 0 7 7 0 0 - 9 0 0 - 1 2 3",
+      "expect": {
+        "PJ_PHONE_DIGITS": 0.65
+      }
+    },
+    {
+      "text": "whatsapp 07700_900_123",
+      "expect": {
+        "PJ_PHONE_DIGITS": 0.65
+      }
+    },
+    {
+      "text": "Pay me at paypal.me/hannah",
+      "expect": {
+        "PJ_PAYMENT_HANDLE": 0.85
+      }
+    },
+    {
+      "text": "Send it to $hannahcole",
+      "expect": {
+        "PJ_PAYMENT_HANDLE": 0.65
+      }
+    },
+    {
+      "text": "venmo @hannah-cole and we skip the fee",
+      "expect": {
+        "PJ_PAYMENT_HANDLE": 0.75
+      }
+    },
+    {
+      "text": "message me on wa.me/447700900123",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.85
+      }
+    },
+    {
+      "text": "Ping me on t.me/hannah",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.85
+      }
+    },
+    {
+      "text": "@hannah.designs on instagram",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.65
+      }
+    },
+    {
+      "text": "my insta is @hannah.designs",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.65
+      }
+    },
+    {
+      "text": "telegram: hannahcole_studio",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.65
+      }
+    },
+    {
+      "text": "let's talk outside, contact me on telegram",
+      "expect": {
+        "PJ_SOCIAL_HANDLE": 0.65
+      }
+    },
+    {
+      "text": "IBAN GB82 WEST 1234 5698 7654 32 for the deposit",
+      "expect": {
+        "IBAN_CODE": 0.65
+      }
+    },
+    {
+      "text": "card 4111 1111 1111 1111 works",
+      "expect": {
+        "CREDIT_CARD": 0.65
+      }
+    },
+    {
+      "text": "BTC to 1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+      "expect": {
+        "CRYPTO": 0.65
+      }
+    },
+    {
+      "text": "send USDT to 0x52908400098527886E0F7030069857D2E4169EE7",
+      "expect": {
+        "PJ_CRYPTO_WALLET": 0.65
+      }
+    },
+    {
+      "text": "trc20 wallet TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7",
+      "expect": {
+        "PJ_CRYPTO_WALLET": 0.65
+      }
+    }
+  ],
+  "negative": [
+    "Happy to start Monday — the brief reads well, 3 revisions included.",
+    "Stage 2 of 3, due in 14 days",
+    "Delivered 2026-10-29 14:30, invoice to follow",
+    "The deadline moved to 29/10/2026 at 09:00.",
+    "Let's meet at noon. Then we review the brief.",
+    "Budget is $1,250 for stage one",
+    "Total for the three stages: 1,250,000",
+    "Telegram is a great app, but let's keep it here.",
+    "I'll mention @hannah in the project thread",
+    "Masked already: [phone hidden] and [email hidden]"
+  ]
+}

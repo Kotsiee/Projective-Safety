@@ -12,6 +12,7 @@ ROUTES = {
     "/screen/image": "post",
     "/screen/video": "post",
     "/presidio/analyzer/analyze": "post",
+    "/presidio/anonymizer/anonymize": "post",
 }
 
 

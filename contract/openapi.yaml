@@ -31,6 +31,7 @@ x-gateway:
   /screen/image: { body_limit_bytes: 8388608, timeout_seconds: 15 }
   /screen/video: { body_limit_bytes: 67108864, timeout_seconds: 110 }
   /presidio/analyzer/analyze: { body_limit_bytes: 262144, timeout_seconds: 10 }
+  /presidio/anonymizer/anonymize: { body_limit_bytes: 262144, timeout_seconds: 10 }
 
 paths:
   /healthz:
@@ -193,8 +194,10 @@ paths:
       summary: Tier 3 leakage scoring, proxied unchanged to presidio-analyzer `/analyze` (EPI §6.2)
       description: |
         A straight reverse proxy, so the body is Presidio's own shape, not the verdict envelope.
-        Projective's recognisers travel per request as `ad_hoc_recognizers`. The response holds
-        offsets and scores only, never the matched text.
+        Projective's recognisers travel per request as `ad_hoc_recognizers` (Decision #345 (d)); the
+        node holds none. The response holds offsets and scores only, never the matched text.
+        `return_decision_process` is not part of the contract: its explanation echoes context words
+        from the text.
       requestBody:
         required: true
         content:
@@ -210,6 +213,41 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/RecognizerResult"
+        "400":
+          description: Presidio rejected the request (its own error body).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /presidio/anonymizer/anonymize:
+    post:
+      operationId: presidioAnonymize
+      summary: Redacted excerpt for a non-operator, proxied unchanged to presidio-anonymizer `/anonymize` (EPI §6.2)
+      description: |
+        Optional and narrow: the "your message was flagged" notice and samples exported for
+        threshold tuning. The app passes the analyzer's findings back with the excerpt; every span
+        is replaced, so the answer never holds the original contact text. Operators see the
+        server-built evidence snapshot instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnonymizeRequest"
+            example:
+              text: "<excerpt>"
+              analyzer_results: [{ entity_type: PJ_OBFUSCATED_EMAIL, start: 14, end: 39, score: 0.82 }]
+              anonymizers: { DEFAULT: { type: replace, new_value: "[contact hidden]" } }
+      responses:
+        "200":
+          description: The excerpt with every span replaced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnonymizeResponse"
         "400":
           description: Presidio rejected the request (its own error body).
         "401":
@@ -421,3 +459,39 @@ components:
         start: { type: integer, minimum: 0 }
         end: { type: integer, minimum: 0 }
         score: { type: number, minimum: 0, maximum: 1 }
+
+    AnonymizeRequest:
+      type: object
+      required: [text, analyzer_results]
+      properties:
+        text: { type: string }
+        analyzer_results:
+          type: array
+          items: { $ref: "#/components/schemas/RecognizerResult" }
+        anonymizers:
+          type: object
+          description: Operator per entity type; `DEFAULT` covers the rest. Projective uses `replace`.
+          additionalProperties:
+            type: object
+            required: [type]
+            properties:
+              type: { type: string, enum: [replace, redact, mask, hash] }
+              new_value: { type: string }
+
+    AnonymizeResponse:
+      type: object
+      required: [text, items]
+      properties:
+        text: { type: string }
+        items:
+          type: array
+          description: One per replaced span; `text` is the replacement, never the original.
+          items:
+            type: object
+            required: [start, end, entity_type, text, operator]
+            properties:
+              start: { type: integer, minimum: 0 }
+              end: { type: integer, minimum: 0 }
+              entity_type: { type: string }
+              text: { type: string }
+              operator: { type: string }

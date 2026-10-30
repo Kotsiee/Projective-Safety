@@ -70,6 +70,10 @@
 			uri strip_prefix /presidio/analyzer
 			import proxy presidio-analyzer:3000 10s 262144
 		}
+		handle /presidio/anonymizer/anonymize {
+			uri strip_prefix /presidio/anonymizer
+			import proxy presidio-anonymizer:3000 10s 262144
+		}
 		handle /scan/file {
 			import proxy safety-api:8080 60s 67108864
 		}
