@@ -3,7 +3,7 @@ info:
   title: projective-safety
   version: 0.1.0
   description: |
-    The private content-safety node for Projective (EPI Â§6). Every route sits behind the Caddy
+    The private content-safety node for Projective (EPI §6). Every route sits behind the Caddy
     gateway on the private link. Nothing the node receives is kept after it answers, and no
     content or PII is logged.
 
@@ -51,10 +51,10 @@ paths:
   /scan/file:
     post:
       operationId: scanFile
-      summary: ClamAV scan of one file (EPI Â§6.4)
+      summary: ClamAV scan of one file (EPI §6.4)
       description: |
         The body is streamed to clamd with `zINSTREAM` and never written to disk. `stream: OK`
-        maps to `clean`, `â€¦ FOUND` to `infected`. clamd's size limit maps to `413`; a socket error
+        maps to `clean`, `… FOUND` to `infected`. clamd's size limit maps to `413`; a socket error
         or clamd being down maps to `503`.
       parameters:
         - name: X-Content-SHA256
@@ -101,7 +101,7 @@ paths:
   /screen/image:
     post:
       operationId: screenImage
-      summary: NudeNet + OCR publication gate for one still (EPI Â§6.3)
+      summary: NudeNet + OCR publication gate for one still (EPI §6.3)
       requestBody:
         required: true
         content:
@@ -113,7 +113,7 @@ paths:
                 image:
                   type: string
                   contentMediaType: image/*
-                  description: The decoded PNG/WebP of the original, longest edge â‰¤ 1280 px.
+                  description: The decoded PNG/WebP of the original, longest edge ≤ 1280 px.
                 purpose:
                   $ref: "#/components/schemas/Purpose"
             encoding:
@@ -151,7 +151,7 @@ paths:
   /screen/video:
     post:
       operationId: screenVideo
-      summary: NudeNet + OCR over sampled frames of a video or GIF (EPI Â§6.3)
+      summary: NudeNet + OCR over sampled frames of a video or GIF (EPI §6.3)
       description: |
         The node samples frames with ffmpeg into tmpfs, screens each, and deletes them before it
         answers. The verdict is the worst over all frames; each finding names its frame index.
@@ -190,7 +190,7 @@ paths:
   /presidio/analyzer/analyze:
     post:
       operationId: presidioAnalyze
-      summary: Tier 3 leakage scoring, proxied unchanged to presidio-analyzer `/analyze` (EPI Â§6.2)
+      summary: Tier 3 leakage scoring, proxied unchanged to presidio-analyzer `/analyze` (EPI §6.2)
       description: |
         A straight reverse proxy, so the body is Presidio's own shape, not the verdict envelope.
         Projective's recognisers travel per request as `ad_hoc_recognizers`. The response holds
