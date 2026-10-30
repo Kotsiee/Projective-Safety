@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -29,6 +30,15 @@ def typed(code: str, message: str, retryable: bool = False) -> dict:
 def compose(tmp_path_factory):
     if not shutil.which("docker"):
         pytest.skip("Docker is not available")
+    # Another run's `up` would recreate this stack with its own token and its `down` would tear it down.
+    # shortcut: check-then-up isn't atomic; two runs starting within the same second can still collide.
+    with socket.socket() as probe:
+        probe.settimeout(3)
+        if probe.connect_ex(("127.0.0.1", 8443)) == 0:
+            pytest.fail(
+                "127.0.0.1:8443 is already in use (another test run or a dev stack?). "
+                f"Stop it first, e.g. `docker compose -p {PROJECT} down`."
+            )
     env_file = tmp_path_factory.mktemp("node") / ".env.safety"
     env_file.write_text(f"SAFETY_NODE_TOKEN={TOKEN}\nSAFETY_NODE_BIND_IP=127.0.0.1\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("SAFETY_NODE_")}  # shell values beat --env-file
