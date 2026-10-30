@@ -112,6 +112,10 @@ Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the 
   as context, and "call" is one: call-led phone shapes are a pattern, not a context word.
 - `/presidio/analyzer/analyze` answers offsets and scores, never the matched text. Don't send
   `return_decision_process`: its explanation echoes context words from the text.
+- **A pattern that doesn't compile gets Presidio's own 500**, passed through the gateway unchanged
+  (only an unreachable or slow engine becomes the typed 503). It is permanent, so never retry it:
+  compile patterns with `regex` at the analyzer image's version before sending. Neither the 500
+  nor Presidio's log line carries the text.
 
 ## Run locally
 
