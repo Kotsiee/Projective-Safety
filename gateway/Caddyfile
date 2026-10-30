@@ -2,52 +2,99 @@
 # line. Access logging stays off: no `log` directive. Validate with `caddy validate` before deploy.
 {
 	auto_https off
+	servers {
+		# write must outlast read_body plus the slowest route's timeout (/screen/video).
+		timeouts {
+			read_header 10s
+			read_body 60s
+			write 180s
+			idle 2m
+		}
+	}
+}
+
+# A typed Error (contract `Error`): code, message, retryable, status.
+(typed_error) {
+	header Content-Type application/json
+	respond `{"error":"{args[0]}","message":"{args[1]}","retryable":{args[2]}}` {args[3]}
+}
+
+# One contract route: upstream, response timeout, body cap in bytes. Values mirror the contract's
+# `x-gateway`. max_size alone only trips once the upstream reads past it (an upstream that answers
+# early would win), so the declared length is checked first and a body without one is refused.
+(proxy) {
+	@unsized header !Content-Length
+	@oversized expression `int({http.request.header.Content-Length}) > {args[2]}`
+	error @unsized 411
+	error @oversized 413
+	request_body {
+		max_size {args[2]}
+	}
+	reverse_proxy {args[0]} {
+		transport http {
+			dial_timeout 2s
+			response_header_timeout {args[1]}
+		}
+	}
 }
 
 :8443 {
 	# tls /etc/caddy/tls/node.crt /etc/caddy/tls/node.key   # production
 
-	# shortcut: Caddy's header matcher is a plain string compare, not constant-time; N1 moves the
-	# check to a constant-time compare (forward_auth to safety-api, hmac.compare_digest).
-	@unauthorised not header Authorization "Bearer {$SAFETY_NODE_TOKEN}"
-	@safety_api path /scan/file /screen/image /screen/video
+	header {
+		-Server
+		defer
+	}
 
-	# `route` keeps directives in written order, so the 401 runs before any proxy.
+	@healthz {
+		method GET
+		path /healthz
+	}
+
+	# `route` keeps directives in written order, so the auth check runs before any proxy.
 	route {
-		handle /healthz {
+		handle @healthz {
 			reverse_proxy safety-api:8080
 		}
-		handle @unauthorised {
-			header Content-Type application/json
-			respond `{"error":"unauthorized","message":"Missing or invalid bearer token.","retryable":false}` 401
+
+		# safety-api compares the bearer in constant time; a non-2xx answer goes back to the caller.
+		forward_auth safety-api:8080 {
+			uri /auth
+			transport http {
+				dial_timeout 2s
+				response_header_timeout 2s
+			}
 		}
-		request_body {
-			max_size 64MB
-		}
+
 		handle /presidio/analyzer/analyze {
 			uri strip_prefix /presidio/analyzer
-			reverse_proxy presidio-analyzer:3000
+			import proxy presidio-analyzer:3000 10s 262144
 		}
-		handle @safety_api {
-			reverse_proxy safety-api:8080
+		handle /scan/file {
+			import proxy safety-api:8080 60s 67108864
+		}
+		handle /screen/image {
+			import proxy safety-api:8080 15s 8388608
+		}
+		handle /screen/video {
+			import proxy safety-api:8080 110s 67108864
 		}
 		handle {
-			header Content-Type application/json
-			respond `{"error":"invalid_request","message":"Unknown route.","retryable":false}` 404
+			import typed_error invalid_request "Unknown route." false 404
 		}
 	}
 
-	# Gateway-raised errors (oversized body, unreachable engine) keep the typed Error shape.
+	# Gateway-raised errors (missing length, oversized body, unreachable or slow engine) keep the typed shape.
+	handle_errors 411 {
+		import typed_error invalid_request "Content-Length is required." false 411
+	}
 	handle_errors 413 {
-		header Content-Type application/json
-		respond `{"error":"payload_too_large","message":"The body exceeds the route limit.","retryable":false}` 413
+		import typed_error payload_too_large "The body exceeds the route limit." false 413
 	}
 	handle_errors 502 503 504 {
-		header Content-Type application/json
-		respond `{"error":"engine_unavailable","message":"An engine is unavailable.","retryable":true}` 503
+		import typed_error engine_unavailable "An engine is unavailable." true 503
 	}
 	handle_errors {
-		header Content-Type application/json
-		respond `{"error":"internal","message":"Gateway error.","retryable":false}` 500
+		import typed_error internal "Gateway error." false 500
 	}
 }

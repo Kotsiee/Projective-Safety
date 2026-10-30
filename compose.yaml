@@ -15,9 +15,6 @@ services:
     image: caddy:2.11.7@sha256:5e5286cb37d44086d651a5363f05f43a692ce4d649d88fb1bd844579f45fa9e8
     ports:
       - "${SAFETY_NODE_BIND_IP:?set SAFETY_NODE_BIND_IP in .env.safety}:8443:8443"
-    environment:
-      # :? refuses to start with an empty token, which would accept "Bearer " as valid.
-      SAFETY_NODE_TOKEN: ${SAFETY_NODE_TOKEN:?set SAFETY_NODE_TOKEN in .env.safety}
     volumes:
       - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./gateway/tls:/etc/caddy/tls:ro # production only: the node certificate and key
@@ -39,6 +36,9 @@ services:
     read_only: true
     tmpfs: ["/tmp:size=256m"]
     environment:
+      # The gateway's forward_auth asks safety-api, which compares in constant time.
+      # :? refuses to start with an empty token, which would accept "Bearer " as valid.
+      SAFETY_NODE_TOKEN: ${SAFETY_NODE_TOKEN:?set SAFETY_NODE_TOKEN in .env.safety}
       CLAMD_HOST: clamav
       CLAMD_PORT: "3310"
       MAX_UPLOAD_BYTES: "67108864" # 64 MiB: above the largest bucket limit (50 MiB)
@@ -49,6 +49,9 @@ services:
   clamav:
     <<: *defaults
     image: clamav/clamav:1.5.4@sha256:bda39705e291105049c3936e2803ac90b955172af8030f94f05dce1252df6c6d
+    environment:
+      FRESHCLAM_CHECKS: "12" # every 2 h; the image default (1/day) would trip the 24 h db_time alert
+    tmpfs: ["/tmp:size=512m"] # clamd spools INSTREAM bytes and extracted archives here: never on disk
     volumes:
       - ./clamav/clamd.conf:/etc/clamav/clamd.conf:ro
       - clamav_db:/var/lib/clamav # signatures only; never scanned content

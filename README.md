@@ -34,6 +34,19 @@ Verdict responses carry `{verdict, scores, model, version, ms}`. Errors are a ty
 `{error, message, retryable}` with a non-2xx status, never 200. The Presidio route returns
 Presidio's own shape (offsets and scores, never matched text).
 
+## Gateway
+
+- **Auth.** Caddy's header matcher is not constant-time, so every request except `GET /healthz`
+  goes through `forward_auth` to safety-api's internal `GET /auth`. That endpoint compares the
+  whole `Authorization` header to `Bearer <token>` with `hmac.compare_digest`. A miss gets a typed
+  401 before any engine sees the request or its body. `/auth` itself is not routable from outside.
+- **Body caps and timeouts** are set per route in the contract's `x-gateway` block and enforced in
+  the Caddyfile; a test fails if the two drift. Over the cap gets a typed 413. An engine that
+  can't be dialled in 2 s, or doesn't answer within its route timeout, gets a typed 503
+  (`retryable: true`).
+- **Server timeouts:** 10 s to read headers, 60 s to read a body, 180 s for the whole exchange.
+- Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
+
 The routes are scaffolded in N0: only `/healthz` answers so far. `/scan/file` lands in N2,
 `/screen/*` in N3 and the Presidio recognisers in N4.
 
@@ -84,7 +97,7 @@ gateway can never run with an empty token.
 
 | Variable | Set in | Used by | Meaning |
 | :-- | :-- | :-- | :-- |
-| `SAFETY_NODE_TOKEN` | `.env.safety` | gateway | The bearer every caller sends as `Authorization: Bearer <token>`. 32 random bytes, hex. The app holds the same value. |
+| `SAFETY_NODE_TOKEN` | `.env.safety` | safety-api | The bearer every caller sends as `Authorization: Bearer <token>`. 32 random bytes, hex. The app holds the same value. The gateway's `forward_auth` asks safety-api to check it, and safety-api refuses to start if it is empty. |
 | `SAFETY_NODE_BIND_IP` | `.env.safety` | gateway port | The host interface port 8443 is published on. `127.0.0.1` in development; the private-link IP (VPC, WireGuard or Tailscale) in production. Never `0.0.0.0`. |
 | `CLAMD_HOST` | `compose.yaml` | safety-api | clamd's host on the internal network (`clamav`). |
 | `CLAMD_PORT` | `compose.yaml` | safety-api | clamd's TCP port (`3310`). Not published. |
@@ -115,6 +128,16 @@ Activate it, then:
 pip install -r requirements-dev.txt
 ```
 
+Unit tests only (seconds, no Docker):
+
+```bash
+pytest -m "not integration"
+```
+
+Everything, including the live gateway tests. These bring up the whole stack as compose project
+`projective-safety-it` on `127.0.0.1:8443`, so stop anything else on that port first. The first
+run downloads the ClamAV signatures and takes a few minutes; later runs reuse the volume:
+
 ```bash
 pytest
 ```
@@ -135,7 +158,8 @@ docker compose --env-file .env.safety.example run --rm --no-deps gateway caddy v
   `/v1/files/scan` and `/v1/images/screen`. Shapes follow EPI §6.2–§6.4, inside the shared
   verdict envelope: EPI's `elapsed_ms` is `ms`, its `models` / `engine` objects are `version`,
   and its `categories` / `text_entities` sit in `scores`.
-- **A bad token gets a typed 401**, not EPI's bare 404.
+- **A bad token gets a typed 401**, not EPI's bare 404, and the token is compared in constant time
+  by safety-api through `forward_auth` rather than by Caddy's header matcher.
 - **Only `/presidio/analyzer/analyze`** reaches Presidio, not the whole `/presidio/analyzer/*` tree.
 - **presidio-anonymizer is not deployed yet.** EPI §6.2 calls it optional and it has no route in the
   contract; N4 adds it with one.

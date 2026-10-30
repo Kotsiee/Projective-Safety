@@ -41,8 +41,12 @@ def test_verdicts_carry_the_envelope_and_never_200_an_error():
         assert {"401", "503"} <= responses.keys()
 
 
-def test_gateway_routes_exactly_the_contract():
+def test_gateway_routes_and_limits_match_the_contract():
     caddyfile = (ROOT / "gateway" / "Caddyfile").read_text(encoding="utf-8")
-    lines = re.findall(r"^\s*(?:handle|@\w+ path) (/[^{\n]+)", caddyfile, re.M)
-    routed = {p for line in lines for p in line.split()}
-    assert routed == set(ROUTES)
+    proxied = {
+        path: {"body_limit_bytes": int(size), "timeout_seconds": int(secs)}
+        for path, secs, size in re.findall(r"handle (/\S+) \{[^}]*?import proxy \S+ (\d+)s (\d+)\n", caddyfile)
+    }
+    assert proxied == SPEC["x-gateway"]
+    assert re.search(r"@healthz \{[^}]*path /healthz\n", caddyfile)
+    assert {*proxied, "/healthz"} == set(ROUTES)

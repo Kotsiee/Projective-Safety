@@ -1,6 +1,7 @@
 [tool.pytest.ini_options]
 pythonpath = ["safety-api"]
 testpaths = ["tests"]
+markers = ["integration: brings up the compose stack in Docker (minutes on first run)"]
 
 [tool.ruff]
 target-version = "py312"
@@ -10,5 +11,5 @@ line-length = 120
 select = ["E", "F", "I", "B", "UP", "S"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = ["S101", "S105", "S603", "S607"]
 "safety-api/app/main.py" = ["S104"] # binds 0.0.0.0 inside the container's internal network only
