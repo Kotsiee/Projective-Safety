@@ -38,26 +38,45 @@ paths:
     get:
       operationId: healthz
       summary: Liveness. Unauthenticated, and reveals nothing beyond `ok`.
+      description: |
+        `ok` means clamd answered. A valid bearer token, which the gateway forwards but does not
+        require here, adds `details` with the signature age; the app warns when `db_age_s` passes
+        24 h.
       security: []
       responses:
         "200":
-          description: The node is up.
+          description: The node can scan.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Health"
         "503":
-          $ref: "#/components/responses/Unavailable"
+          description: 'An engine is down. The body is `{"ok": false}`.'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
 
   /scan/file:
     post:
       operationId: scanFile
       summary: ClamAV scan of one file (EPI §6.4)
       description: |
-        The body is streamed to clamd with `zINSTREAM` and never written to disk. `stream: OK`
-        maps to `clean`, `… FOUND` to `infected`. clamd's size limit maps to `413`; a socket error
-        or clamd being down maps to `503`.
+        The body is streamed to clamd with `zINSTREAM`; clamd spools it to tmpfs only. `stream: OK`
+        maps to `clean`, `… FOUND` to `infected`. clamd's size limit maps to `413`; a socket error,
+        a timeout or clamd being down maps to `503`.
+
+        Ruling AV-5: a macro-bearing Office file (`Heuristics.OLE2.ContainsMacros.*`) is `clean`
+        with `flags: ["macros"]`. The app admits it privately and never publishes it. Real malware
+        in the same file outranks the macro match and answers `infected`.
       parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          description: The caller's id for this request, logged with the verdict. Otherwise the node makes one.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9-]{1,64}$"
         - name: X-Content-SHA256
           in: header
           required: true
@@ -82,7 +101,8 @@ paths:
                 $ref: "#/components/schemas/FileScanVerdict"
               example:
                 verdict: infected
-                signature: Win.Test.EICAR_HDB-1
+                signature: Eicar-Test-Signature
+                flags: []
                 scores: {}
                 model: clamav
                 version:
@@ -300,6 +320,20 @@ components:
       additionalProperties: false
       properties:
         ok: { type: boolean }
+        details:
+          type: object
+          description: Only with a valid bearer token.
+          properties:
+            clamd:
+              type: object
+              required: [clamav, db_version, db_time, db_age_s]
+              properties:
+                clamav: { type: string }
+                db_version: { type: string }
+                db_time: { type: string, format: date-time }
+                db_age_s:
+                  type: integer
+                  description: Seconds since the signature database was built.
 
     Error:
       type: object
@@ -346,7 +380,7 @@ components:
       allOf:
         - $ref: "#/components/schemas/VerdictEnvelope"
         - type: object
-          required: [signature]
+          required: [signature, flags]
           properties:
             verdict:
               type: string
@@ -354,6 +388,15 @@ components:
             signature:
               type: [string, "null"]
               description: The matched ClamAV signature; null when clean.
+            flags:
+              type: array
+              uniqueItems: true
+              description: |
+                Findings that admit the file but bar publication. `macros`: macro-bearing Office
+                file (ruling AV-5).
+              items:
+                type: string
+                enum: [macros]
             scores:
               type: object
               maxProperties: 0

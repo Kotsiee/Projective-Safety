@@ -16,7 +16,7 @@ The binding design lives in the Projective repo:
 | `gateway/Caddyfile` | The only HTTP surface: bearer check, routing, typed errors |
 | `gateway/tls/` | Production certificate and key (git-ignored; empty in development) |
 | `safety-api/` | FastAPI app, Dockerfile, pinned `requirements.txt` |
-| `clamav/clamd.conf` | clamd limits (EPI §6.4) |
+| `clamav/clamd.conf` | clamd limits and the AV-5 macro flag (EPI §6.4) |
 | `contract/openapi.yaml` | The route contract |
 | `tests/` | pytest suite |
 
@@ -24,7 +24,7 @@ The binding design lives in the Projective repo:
 
 | Route | Engine | Auth |
 | :-- | :-- | :-- |
-| `GET /healthz` | safety-api; answers `{"ok": true}` only | none |
+| `GET /healthz` | safety-api + clamd: `{"ok": true}` when clamd answers, else 503 `{"ok": false}`. A valid bearer adds `details.clamd` (versions, `db_age_s`) | none |
 | `POST /scan/file` | ClamAV via `zINSTREAM` | bearer |
 | `POST /screen/image` | NudeNet + Tesseract OCR | bearer |
 | `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR | bearer |
@@ -48,8 +48,22 @@ Presidio's own shape (offsets and scores, never matched text).
 - **Server timeouts:** 10 s to read headers, 60 s to read a body, 180 s for the whole exchange.
 - Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
 
-The routes are scaffolded in N0: only `/healthz` answers so far. `/scan/file` lands in N2,
-`/screen/*` in N3 and the anonymizer and the Tier 3 corpus in N4.
+`/healthz` and `/scan/file` answer (N2). `/screen/*` lands in N3 and the anonymizer and the Tier 3 corpus in N4.
+
+## Malware scan (`/scan/file`)
+
+- Send the raw bytes with `Content-Length`, `X-Content-SHA256` (lowercase hex) and, optionally,
+  `X-Request-Id`. The gateway answers a typed 411 without `Content-Length` and a typed 413 over
+  64 MiB. safety-api streams the bytes to clamd over `zINSTREAM`; a hash mismatch gets a typed 400.
+- The verdict is `clean` or `infected` (with `signature`). Ruling AV-5: a macro Office file
+  (`Heuristics.OLE2.ContainsMacros.VBA` or `.XLM`) is `clean` with `flags: ["macros"]`; the app
+  admits it privately and never publishes it. `HeuristicScanPrecedence no` makes real malware in
+  the same file answer `infected` instead.
+- clamd down, slower than 50 s or answering an error gets a typed 503 (`retryable: true`), and the
+  app fails closed. 50 s sits under the gateway's 60 s timeout.
+- **Signature age.** Cisco publishes `daily` about once a day, so a fully updated node can show
+  `db_age_s` just over 24 h. EPI §6.4's 24 h staleness alert would fire on a healthy node; the
+  app's threshold (prompt A3) belongs nearer 48 h.
 
 ## Tier 3 (Presidio)
 
@@ -117,7 +131,8 @@ gateway can never run with an empty token.
 | `SAFETY_NODE_BIND_IP` | `.env.safety` | gateway port | The host interface port 8443 is published on. `127.0.0.1` in development; the private-link IP (VPC, WireGuard or Tailscale) in production. Never `0.0.0.0`. |
 | `CLAMD_HOST` | `compose.yaml` | safety-api | clamd's host on the internal network (`clamav`). |
 | `CLAMD_PORT` | `compose.yaml` | safety-api | clamd's TCP port (`3310`). Not published. |
-| `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). |
+| `FRESHCLAM_CHECKS` | `compose.yaml` | clamav | Signature checks per day: 12 (every 2 h). The image default is 1. |
+| `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). Must not exceed clamd's `StreamMaxLength` (64M): clamd's own limit resets the socket, which can turn a 413 into a 503. A test enforces it. |
 | `PORT` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | Each one's listen port (`3000`). Not published. |
 | `LOG_LEVEL` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | `WARNING`, so request text never reaches a log. |
 
@@ -125,8 +140,11 @@ gateway can never run with an empty token.
 
 - No volume holds content. `clamav_db` holds signatures only; safety-api's root filesystem is
   read-only and its scratch space is a 256 MB tmpfs.
+- clamav's `/tmp` is a 512 MB tmpfs for clamd's INSTREAM spool and extracted archives, so scanned
+  bytes never reach disk.
 - Logs carry the request id, verdict, latency and model version only. Caddy has no access log,
-  uvicorn runs with `--no-access-log`, Presidio logs at `WARNING`, and clamd keeps no log file.
+  uvicorn runs with `--no-access-log`, Presidio logs at `WARNING`, and clamd has no log file: its stdout carries startup lines, size warnings and
+  `instream(<internal ip>): <signature> FOUND`, never content.
 - `safety_internal` has no route to the internet. Only clamav also joins `updates`, so freshclam
   can reach the signature mirror. Only the gateway joins `edge`, which carries its published port.
 - Every image is pinned by digest and every Python package with `==`. Models are fetched when the
@@ -149,6 +167,9 @@ Unit tests only (seconds, no Docker):
 ```bash
 pytest -m "not integration"
 ```
+
+The scan tests run on a fake clamd. To run them on a real one, publish clamd's 3310 with a local
+compose override and set `CLAMD_TEST_ADDR=127.0.0.1:3310` before `pytest tests/test_clamav.py`.
 
 Everything, including the live gateway tests. These bring up the whole stack as compose project
 `projective-safety-it` on `127.0.0.1:8443`, so stop anything else on that port first. The first
