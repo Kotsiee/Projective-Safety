@@ -17,10 +17,18 @@ FIXTURES = Path(__file__).parent / "fixtures"
 client = TestClient(app)
 
 
-def post(route: str, field: str, fixture: str | bytes, purpose: str = "showcase", thresholds: str | None = None):
+def post(route, field, fixture, purpose="showcase", thresholds=None, recognizers=None):
     data = fixture if isinstance(fixture, bytes) else (FIXTURES / fixture).read_bytes()
-    form = {"purpose": purpose} | ({"moderation_image_thresholds": thresholds} if thresholds else {})
-    return client.post(route, files={field: ("upload", data)}, data=form)
+    form = {"purpose": purpose, "moderation_image_thresholds": thresholds, "ad_hoc_recognizers": recognizers}
+    return client.post(route, files={field: ("upload", data)}, data={k: v for k, v in form.items() if v})
+
+
+# The Tier 3 corpus's phone recogniser (N4), as the app would send it.
+PHONE_DIGITS = next(
+    r
+    for r in json.loads((FIXTURES / "pii_corpus.json").read_text(encoding="utf-8"))["request"]["ad_hoc_recognizers"]
+    if r["supported_entity"] == "PJ_PHONE_DIGITS"
+)
 
 
 class FakeDetector:
@@ -116,9 +124,68 @@ def test_invalid_request_thresholds_are_a_typed_400(engines, thresholds):
     assert engines["detector"].calls == 0
 
 
+def test_ad_hoc_recognisers_travel_with_the_request_and_can_flag(engines, monkeypatch):
+    engines["text"] = "CALL 07700 900123"
+    sent = {}
+
+    def analyzer(request, timeout):
+        sent.update(json.loads(request.data))
+        return io.BytesIO(
+            json.dumps([{"entity_type": "PJ_PHONE_DIGITS", "start": 0, "end": 17, "score": 0.75}]).encode()
+        )
+
+    monkeypatch.setattr(screen.urllib.request, "urlopen", analyzer)
+    limits = json.dumps({"PHONE_NUMBER": 0.6, "PJ_PHONE_DIGITS": 0.6})
+    body = post("/screen/image", "image", "safe.png", thresholds=limits, recognizers=json.dumps([PHONE_DIGITS])).json()
+    assert sent["ad_hoc_recognizers"] == [PHONE_DIGITS]
+    assert sent["entities"] == ["PHONE_NUMBER", "PJ_PHONE_DIGITS"]
+    assert body["verdict"] == "flagged"
+    assert body["scores"]["text_entities"] == [{"entity_type": "PJ_PHONE_DIGITS", "score": 0.75, "frame": 0}]
+
+
+@pytest.mark.parametrize(
+    ("recognizers", "thresholds"),
+    [
+        ("not json", '{"PJ_PHONE_DIGITS": 0.6}'),
+        ('[{"name": "x"}]', '{"PJ_PHONE_DIGITS": 0.6}'),
+        (json.dumps([PHONE_DIGITS | {"supported_language": "de"}]), '{"PJ_PHONE_DIGITS": 0.6}'),
+        (json.dumps([PHONE_DIGITS | {"deny_list": ["x"]}]), '{"PJ_PHONE_DIGITS": 0.6}'),
+        (json.dumps([PHONE_DIGITS | {"supported_entity": "FACE_MALE"}]), '{"FACE_MALE": 0.6}'),
+        # Presidio itself would answer this with a retryable-looking 500.
+        (
+            json.dumps([PHONE_DIGITS | {"patterns": [{"name": "x", "regex": "(open", "score": 0.9}]}]),
+            '{"PJ_PHONE_DIGITS": 0.6}',
+        ),
+        (json.dumps([PHONE_DIGITS]), None),  # its entity has no threshold, so it would silently never count
+    ],
+)
+def test_invalid_recognisers_are_a_typed_400(engines, recognizers, thresholds):
+    response = post("/screen/image", "image", "safe.png", thresholds=thresholds, recognizers=recognizers)
+    assert response.status_code == 400 and error_of(response) == "invalid_request"
+    assert engines["detector"].calls == 0
+
+
+def test_patterns_are_checked_with_presidios_regex_engine():
+    letters = PHONE_DIGITS | {"patterns": [{"name": "letters", "regex": r"\p{L}+", "score": 0.5}]}
+    screen._RECOGNIZERS.validate_python([letters])  # valid for `regex`, which the stdlib `re` would refuse
+
+
+def test_an_analyzer_refusing_the_recognisers_is_a_400_not_a_retry(engines, monkeypatch):
+    engines["text"] = "CALL 07700 900123"
+
+    def refuses(request, timeout):
+        raise urllib.error.HTTPError(screen.ANALYZER_URL, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr(screen.urllib.request, "urlopen", refuses)
+    limits = json.dumps({"PJ_PHONE_DIGITS": 0.6})
+    response = post("/screen/image", "image", "safe.png", thresholds=limits, recognizers=json.dumps([PHONE_DIGITS]))
+    assert response.status_code == 400 and error_of(response) == "invalid_request"
+    assert response.json()["retryable"] is False
+
+
 def test_the_contract_lists_exactly_the_accepted_threshold_keys():
     spec = yaml.safe_load((Path(__file__).parent.parent / "contract" / "openapi.yaml").read_text(encoding="utf-8"))
-    keys = spec["components"]["schemas"]["ImageThresholds"]["contentSchema"]["propertyNames"]["enum"]
+    keys = spec["components"]["schemas"]["ImageThresholds"]["contentSchema"]["propertyNames"]["anyOf"][0]["enum"]
     assert set(keys) == screen.NUDENET_LABELS | screen.OCR_ENTITIES and len(keys) == len(set(keys))
     assert set(screen.THRESHOLDS) <= set(keys)
 

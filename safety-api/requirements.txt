@@ -1,5 +1,6 @@
 # Every package pinned, transitive ones too (pip freeze of the built image). Direct dependencies:
-# fastapi, uvicorn, python-multipart, nudenet, onnxruntime, opencv-python-headless, numpy, pillow.
+# fastapi, uvicorn, python-multipart, nudenet, onnxruntime, opencv-python-headless, numpy, pillow, regex.
+# regex must match the presidio-analyzer image's version, so recogniser patterns validate the same way.
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
@@ -19,6 +20,7 @@ protobuf==7.36.2
 pydantic==2.14.2
 pydantic_core==2.50.2
 python-multipart==0.0.32
+regex==2026.2.28
 starlette==1.10.0
 typing-inspection==0.4.4
 typing_extensions==4.16.0

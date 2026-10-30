@@ -78,16 +78,24 @@ Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the 
   its start would let the rest through. ffmpeg reads local files through the mov, matroska and gif
   demuxers only: no playlists, concat or network protocols.
 - **Each frame** goes through NudeNet 320n and Tesseract. OCR text goes to presidio-analyzer for
-  built-in entities only (no custom recognisers, Decision #345 (d)). The verdict is the worst
-  frame. `ocr_text` comes back for the app's Tier 1/2 checks and is never logged. OCR or the
+  its built-in entities, plus any `ad_hoc_recognizers` the request carries. The verdict is the
+  worst frame. `ocr_text` comes back for the app's Tier 1/2 checks and is never logged. OCR or the
   analyzer down, or the budget (12 s / 100 s) spent, gets a typed 503.
 - **Thresholds** (Decision #345 (e)): the app sends its `moderation_image_thresholds` platform
   param as an optional JSON form field. When sent, it replaces the node's defaults entirely; when
   absent, `MODERATION_IMAGE_THRESHOLDS` applies. An unknown key or a value outside 0–1 gets 400.
-- **Phone numbers under the default threshold.** Presidio's phone recogniser scores 0.4 unless a
-  context word (phone, mobile, telephone; not "call") comes before the number. EPI §6.3's 0.60
-  therefore misses most numbers in an image. The app's Tier 1/2 over `ocr_text` still catches
-  them; lowering `PHONE_NUMBER` in the platform param is the owner's call.
+- **Recognisers** (Decision #345 (d)): the app may send Projective's Presidio recognisers as an
+  optional `ad_hoc_recognizers` JSON form field, the same shape it sends for Tier 3. The node
+  keeps none. Each recogniser's entity must have a threshold in the same request's
+  `moderation_image_thresholds`, so one can't silently not count. The node compiles every pattern
+  with Presidio's own engine (`regex`, pinned to the presidio-analyzer image's version; bump the
+  two together), because Presidio answers a bad pattern with a 500 the app would keep retrying.
+  A shape the node or Presidio refuses gets 400, and retrying won't help.
+- **Phone numbers.** Presidio's built-in phone recogniser scores 0.4 unless a context word (phone,
+  mobile, telephone; not "call") comes before the number, under EPI §6.3's 0.60. Send the
+  corpus's `pj_phone_digits` recogniser (its call-led pattern scores 0.75) with a
+  `PJ_PHONE_DIGITS` threshold to catch "CALL 07700 900123" on the node. The app's Tier 1/2 over
+  `ocr_text` catches it either way.
 - Files exist only on tmpfs, inside a temporary directory that is gone before the answer.
 
 ## Tier 3 (Presidio)

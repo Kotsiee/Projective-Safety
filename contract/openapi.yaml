@@ -126,8 +126,8 @@ paths:
       description: |
         Pillow re-decodes the still. More than `MAX_IMAGE_PIXELS` (16 MP by default) is refused
         with `413` before any pixel is decoded, and an animated image with `415` (send it to
-        `/screen/video`). OCR text entities are Presidio built-ins only; the app also runs
-        `ocr_text` through Tier 1/2.
+        `/screen/video`). OCR text is checked for Presidio's built-in entities, plus any
+        `ad_hoc_recognizers` the app sends. The app also runs `ocr_text` through Tier 1/2.
       requestBody:
         required: true
         content:
@@ -144,6 +144,8 @@ paths:
                   $ref: "#/components/schemas/Purpose"
                 moderation_image_thresholds:
                   $ref: "#/components/schemas/ImageThresholds"
+                ad_hoc_recognizers:
+                  $ref: "#/components/schemas/ScreenRecognizers"
             encoding:
               image:
                 contentType: image/png, image/webp
@@ -206,6 +208,8 @@ paths:
                   $ref: "#/components/schemas/Purpose"
                 moderation_image_thresholds:
                   $ref: "#/components/schemas/ImageThresholds"
+                ad_hoc_recognizers:
+                  $ref: "#/components/schemas/ScreenRecognizers"
       responses:
         "200":
           description: Screened.
@@ -436,38 +440,58 @@ components:
         Optional (Decision #345 (e)): the app's `moderation_image_thresholds` platform param as a
         JSON form field, mapping a NudeNet label or OCR entity type to a threshold. When sent, it
         replaces the node's defaults entirely, and a label it leaves out is ignored. When absent,
-        the node uses `MODERATION_IMAGE_THRESHOLDS` (the EPI §6.3 values). An unknown key, a value
-        outside 0–1 or invalid JSON gets `400`. Custom `PJ_*` entities are not accepted: the node
-        runs Presidio built-ins only, and the app checks `ocr_text` with Tier 1/2.
+        the node uses `MODERATION_IMAGE_THRESHOLDS` (the EPI §6.3 values). Keys are the known labels
+        below, plus any entity type an `ad_hoc_recognizers` entry in the same request declares (the
+        pattern alternative). Any other key, a value outside 0–1 or invalid JSON gets `400`.
       contentSchema:
         type: object
         propertyNames:
-          enum:
-            - FEMALE_GENITALIA_COVERED
-            - FACE_FEMALE
-            - BUTTOCKS_EXPOSED
-            - FEMALE_BREAST_EXPOSED
-            - FEMALE_GENITALIA_EXPOSED
-            - MALE_BREAST_EXPOSED
-            - ANUS_EXPOSED
-            - FEET_EXPOSED
-            - BELLY_COVERED
-            - FEET_COVERED
-            - ARMPITS_COVERED
-            - ARMPITS_EXPOSED
-            - FACE_MALE
-            - BELLY_EXPOSED
-            - MALE_GENITALIA_EXPOSED
-            - ANUS_COVERED
-            - FEMALE_BREAST_COVERED
-            - BUTTOCKS_COVERED
-            - EMAIL_ADDRESS
-            - PHONE_NUMBER
-            - URL
-            - CREDIT_CARD
-            - IBAN_CODE
-            - CRYPTO
+          anyOf:
+            - enum:
+                - FEMALE_GENITALIA_COVERED
+                - FACE_FEMALE
+                - BUTTOCKS_EXPOSED
+                - FEMALE_BREAST_EXPOSED
+                - FEMALE_GENITALIA_EXPOSED
+                - MALE_BREAST_EXPOSED
+                - ANUS_EXPOSED
+                - FEET_EXPOSED
+                - BELLY_COVERED
+                - FEET_COVERED
+                - ARMPITS_COVERED
+                - ARMPITS_EXPOSED
+                - FACE_MALE
+                - BELLY_EXPOSED
+                - MALE_GENITALIA_EXPOSED
+                - ANUS_COVERED
+                - FEMALE_BREAST_COVERED
+                - BUTTOCKS_COVERED
+                - EMAIL_ADDRESS
+                - PHONE_NUMBER
+                - URL
+                - CREDIT_CARD
+                - IBAN_CODE
+                - CRYPTO
+            - pattern: "^[A-Z][A-Z0-9_]{1,63}$"
         additionalProperties: { type: number, minimum: 0, maximum: 1 }
+
+    ScreenRecognizers:
+      type: string
+      contentMediaType: application/json
+      description: |
+        Optional (Decision #345 (d)): Projective's own Presidio recognisers, applied to this
+        request's OCR text. The node keeps none. Each one's `supported_entity` becomes a valid key
+        in `moderation_image_thresholds` and must have a threshold there, so a recogniser the app
+        sent can never silently not count. Recognisers are English only and can't claim a NudeNet
+        label. A shape the node refuses, or one Presidio refuses (say, a bad regex), gets `400`,
+        and retrying won't help.
+      contentSchema:
+        type: array
+        items:
+          allOf:
+            - $ref: "#/components/schemas/AdHocRecognizer"
+            - properties:
+                supported_language: { const: en }
 
     MediaVerdict:
       allOf:
@@ -540,24 +564,33 @@ components:
         ad_hoc_recognizers:
           type: array
           items:
+            $ref: "#/components/schemas/AdHocRecognizer"
+
+    AdHocRecognizer:
+      type: object
+      description: A Presidio pattern recogniser. The app sends Projective's per request (Decision #345 (d)).
+      required: [name, supported_language, supported_entity, patterns]
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        supported_language: { type: string }
+        supported_entity:
+          type: string
+          pattern: "^[A-Z][A-Z0-9_]{1,63}$"
+        patterns:
+          type: array
+          minItems: 1
+          items:
             type: object
-            required: [name, supported_language, supported_entity, patterns]
+            required: [name, regex, score]
+            additionalProperties: false
             properties:
               name: { type: string }
-              supported_language: { type: string }
-              supported_entity: { type: string }
-              patterns:
-                type: array
-                items:
-                  type: object
-                  required: [name, regex, score]
-                  properties:
-                    name: { type: string }
-                    regex: { type: string }
-                    score: { type: number, minimum: 0, maximum: 1 }
-              context:
-                type: array
-                items: { type: string }
+              regex: { type: string }
+              score: { type: number, minimum: 0, maximum: 1 }
+        context:
+          type: array
+          items: { type: string }
 
     RecognizerResult:
       type: object

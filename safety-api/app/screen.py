@@ -6,15 +6,19 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from functools import cache
 from importlib.metadata import version as package_version
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
+import regex as presidio_regex  # Presidio's engine at its version: "compiles here" means "compiles there"
 from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 
 class Refused(Exception):
@@ -44,21 +48,54 @@ NUDENET_LABELS = frozenset(
         "BUTTOCKS_COVERED",
     }
 )
-# Presidio built-ins only: Projective's own recognisers travel per request from the app (Decision #345 (d)),
-# which also runs ocr_text through Tier 1/2.
+# Presidio's built-ins. Projective's own recognisers never live on the node: the app sends them per request
+# (Decision #345 (d)), and also runs ocr_text through Tier 1/2.
 OCR_ENTITIES = frozenset({"EMAIL_ADDRESS", "PHONE_NUMBER", "URL", "CREDIT_CARD", "IBAN_CODE", "CRYPTO"})
 
 
-def parse_thresholds(raw: str) -> dict[str, float]:
+def parse_thresholds(raw: str, extra_entities: frozenset[str] = frozenset()) -> dict[str, float]:
     """A moderation_image_thresholds map (env or per request): known labels only, each from 0 to 1."""
     value = json.loads(raw)
     if (
         not isinstance(value, dict)
-        or value.keys() - NUDENET_LABELS - OCR_ENTITIES
+        or value.keys() - NUDENET_LABELS - OCR_ENTITIES - extra_entities
         or not all(type(v) in (int, float) and 0 <= v <= 1 for v in value.values())
     ):
         raise ValueError("Thresholds map known NudeNet labels or OCR entity types to numbers from 0 to 1.")
     return value
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class _Pattern(_Strict):
+    name: str
+    regex: str
+    score: float = Field(ge=0, le=1)
+
+    @field_validator("regex")
+    @classmethod
+    def _compiles(cls, value: str) -> str:
+        # Presidio answers a pattern it can't compile with a 500, which the app would retry forever.
+        try:
+            presidio_regex.compile(value, presidio_regex.DOTALL | presidio_regex.MULTILINE | presidio_regex.IGNORECASE)
+        except presidio_regex.error:
+            raise ValueError("the pattern does not compile") from None
+        return value
+
+
+class _Recognizer(_Strict):
+    """A Presidio pattern recogniser, the contract's AdHocRecognizer."""
+
+    name: str
+    supported_language: Literal["en"]  # the OCR text is analysed as English
+    supported_entity: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,63}$")
+    patterns: list[_Pattern] = Field(min_length=1)
+    context: list[str] = []
+
+
+_RECOGNIZERS = TypeAdapter(list[_Recognizer])
 
 
 # EPI §6.3 policy. A label left out is ignored, so covered and face labels never flag.
@@ -74,6 +111,31 @@ THRESHOLDS = (
         **dict.fromkeys(("EMAIL_ADDRESS", "PHONE_NUMBER", "URL", "CREDIT_CARD", "IBAN_CODE"), 0.60),
     }
 )
+
+
+def request_policy(thresholds_json: str | None, recognizers_json: str | None) -> tuple[dict[str, float], list[dict]]:
+    """The request's thresholds (#345 (e)) and ad hoc recognisers (#345 (d)), else the node's defaults.
+
+    Raises ValueError with a message that never echoes the request.
+    """
+    try:
+        recognizers = _RECOGNIZERS.validate_json(recognizers_json) if recognizers_json else []
+    except ValidationError:
+        raise ValueError(
+            "`ad_hoc_recognizers` must be English Presidio pattern recognisers whose regexes compile."
+        ) from None
+    entities = frozenset(r.supported_entity for r in recognizers)
+    if entities & NUDENET_LABELS:
+        raise ValueError("An ad hoc recogniser can't claim a NudeNet label.")
+    try:
+        limits = parse_thresholds(thresholds_json, entities) if thresholds_json else THRESHOLDS
+    except ValueError:
+        raise ValueError("`moderation_image_thresholds` must map known labels or entity types to 0–1.") from None
+    if entities - limits.keys():  # otherwise a recogniser the app sent would silently never count
+        raise ValueError("Every ad hoc recogniser's entity needs a threshold in `moderation_image_thresholds`.")
+    return limits, [r.model_dump() for r in recognizers]
+
+
 FRAME_EVERY_S = float(os.environ.get("FRAME_EVERY_S", "2"))  # ruling T2: one frame per 2 s
 MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "30"))  # ruling T2: at most 30, the first and last always
 if FRAME_EVERY_S <= 0 or MAX_FRAMES < 2:
@@ -118,6 +180,10 @@ def decode_image(data: bytes) -> Image.Image:
     image = image.convert("RGB")
     image.thumbnail((LONGEST_EDGE, LONGEST_EDGE))
     return image
+
+
+def still_frames(src: BinaryIO) -> list[Image.Image]:
+    return [decode_image(src.read())]
 
 
 def interval_s(duration_s: float) -> float:
@@ -201,16 +267,22 @@ def ocr(frame: Image.Image) -> str:
     )
 
 
-def text_entities(text: str, thresholds: dict[str, float]) -> dict[str, float]:
+def text_entities(text: str, thresholds: dict[str, float], recognizers: Sequence[dict] = ()) -> dict[str, float]:
     """Presidio entities in the OCR text at or over their threshold: types and scores only, never the text."""
     body = {"text": text, "language": "en", "entities": list(thresholds), "score_threshold": min(thresholds.values())}
+    if recognizers:
+        body["ad_hoc_recognizers"] = list(recognizers)
     request = urllib.request.Request(
         ANALYZER_URL, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
     )
     try:
         with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - a fixed internal http URL
             results = json.load(response)
-    except (OSError, ValueError):  # URLError, HTTPError and timeouts are OSErrors; bad JSON is a ValueError
+    except urllib.error.HTTPError as refused:
+        if 400 <= refused.code < 500:  # the request's own recognisers (say, a bad regex): retrying can't help
+            raise Refused(400, "invalid_request", "The analyzer refused the request's recognisers.", False) from None
+        raise Refused(503, "engine_unavailable", "The text analyzer is unavailable.", True) from None
+    except (OSError, ValueError):  # URLError and timeouts are OSErrors; bad JSON is a ValueError
         raise Refused(503, "engine_unavailable", "The text analyzer is unavailable.", True) from None
     best: dict[str, float] = {}
     for found in results:
@@ -220,10 +292,12 @@ def text_entities(text: str, thresholds: dict[str, float]) -> dict[str, float]:
     return best
 
 
-def screen(frames: list[Image.Image], deadline: float, limits: dict[str, float] = THRESHOLDS) -> dict:
-    """Screen every frame against `limits` (the request's thresholds, else the node's). The worst frame decides."""
+def screen(
+    frames: list[Image.Image], deadline: float, limits: dict[str, float] = THRESHOLDS, recognizers: Sequence[dict] = ()
+) -> dict:
+    """Screen every frame against `limits`, from request_policy. The worst frame decides."""
     nsfw = {label: v for label, v in limits.items() if label in NUDENET_LABELS}
-    ocr_entities = {entity: v for entity, v in limits.items() if entity in OCR_ENTITIES}
+    ocr_entities = {entity: v for entity, v in limits.items() if entity not in NUDENET_LABELS}
     categories, entities, ocr_text = [], [], []
     for index, frame in enumerate(frames):
         if time.perf_counter() > deadline:
@@ -232,7 +306,7 @@ def screen(frames: list[Image.Image], deadline: float, limits: dict[str, float] 
         text = ocr(frame)
         ocr_text.append(text)
         if text and ocr_entities:
-            found = text_entities(text, ocr_entities)
+            found = text_entities(text, ocr_entities, recognizers)
             entities += [{"entity_type": k, "score": round(v, 4), "frame": index} for k, v in found.items()]
     return {
         "verdict": "flagged" if categories or entities else "clean",

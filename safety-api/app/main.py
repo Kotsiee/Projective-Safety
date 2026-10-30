@@ -109,19 +109,19 @@ def _screen_upload(
     frames_of: Callable[[BinaryIO], list[Image.Image]],
     budget_s: float,
     thresholds: str | None,
+    recognizers: str | None,
 ) -> dict | JSONResponse:
     if upload is None or purpose not in _PURPOSES:
         return error(400, "invalid_request", f"Send the `{kind}` file and a `purpose` ({', '.join(_PURPOSES)}).")
     if upload.size is not None and upload.size > MAX_UPLOAD_BYTES:
         return error(413, "payload_too_large", "The upload exceeds the screening limit.")
-    try:  # Decision #345 (e): the app's moderation_image_thresholds when sent, else the node's defaults
-        limits = screen.parse_thresholds(thresholds) if thresholds else screen.THRESHOLDS
-    except ValueError:
-        message = "`moderation_image_thresholds` must map known NudeNet labels or OCR entity types to 0–1."
-        return error(400, "invalid_request", message)
+    try:
+        limits, adhoc = screen.request_policy(thresholds, recognizers)
+    except ValueError as invalid:
+        return error(400, "invalid_request", str(invalid))
     rid, started = _request_id(request), time.perf_counter()
     try:
-        result = screen.screen(frames_of(upload.file), deadline=started + budget_s, limits=limits)
+        result = screen.screen(frames_of(upload.file), started + budget_s, limits, adhoc)
         result |= {"version": screen.versions(), "ms": _ms(started)}
     except screen.Refused as refused:
         log.warning("screen_%s request_id=%s verdict=refused status=%d ms=%d", kind, rid, refused.args[0], _ms(started))
@@ -141,9 +141,10 @@ def screen_image(
     image: Annotated[UploadFile | None, File()] = None,
     purpose: Annotated[str, Form()] = "",
     moderation_image_thresholds: Annotated[str | None, Form()] = None,
+    ad_hoc_recognizers: Annotated[str | None, Form()] = None,
 ) -> dict | JSONResponse:
     return _screen_upload(
-        "image", request, image, purpose, lambda f: [screen.decode_image(f.read())], 12, moderation_image_thresholds
+        "image", request, image, purpose, screen.still_frames, 12, moderation_image_thresholds, ad_hoc_recognizers
     )
 
 
@@ -153,5 +154,8 @@ def screen_video(
     video: Annotated[UploadFile | None, File()] = None,
     purpose: Annotated[str, Form()] = "",
     moderation_image_thresholds: Annotated[str | None, Form()] = None,
+    ad_hoc_recognizers: Annotated[str | None, Form()] = None,
 ) -> dict | JSONResponse:
-    return _screen_upload("video", request, video, purpose, screen.sample_frames, 100, moderation_image_thresholds)
+    return _screen_upload(
+        "video", request, video, purpose, screen.sample_frames, 100, moderation_image_thresholds, ad_hoc_recognizers
+    )
