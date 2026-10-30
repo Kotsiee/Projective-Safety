@@ -35,7 +35,10 @@ def compose(tmp_path_factory):
     base = ["docker", "compose", "-p", PROJECT, "--env-file", str(env_file)]
 
     def run(*args: str) -> str:
-        return subprocess.run([*base, *args], cwd=ROOT, env=env, check=True, capture_output=True, text=True).stdout
+        # encoding, not text=True: Docker writes UTF-8, and text=True decodes as cp1252 on Windows.
+        return subprocess.run(
+            [*base, *args], cwd=ROOT, env=env, check=True, capture_output=True, encoding="utf-8"
+        ).stdout
 
     run("up", "-d", "--build", "--wait", "--wait-timeout", "900")
     yield run
@@ -129,7 +132,7 @@ def test_engines_are_unreachable_from_outside_the_internal_network(compose, serv
         ["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", container],
         check=True,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
     ).stdout
     ip = json.loads(networks)[f"{PROJECT}_safety_internal"]["IPAddress"]
 
