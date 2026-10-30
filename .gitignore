@@ -1,1 +1,8 @@
-/.env.local
+.env*
+!.env.safety.example
+gateway/tls/*
+!gateway/tls/.gitkeep
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/

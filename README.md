@@ -1,1 +1,148 @@
-Hello
+# projective-safety
+
+The private content-safety node for Projective: ClamAV upload scanning, the NudeNet + OCR
+publication gate, and Presidio Tier 3 leakage scoring, behind one authenticated Caddy gateway.
+
+The binding design lives in the Projective repo:
+`documentation/api/EXTERNAL_PROVIDERS_AND_INFRASTRUCTURE_SPECIFICATION.md` §6 (EPI) and
+`documentation/architecture/SECURITY_MODERATION_AND_AI_GAPS.md` §3–§6. The HTTP contract is
+[`contract/openapi.yaml`](contract/openapi.yaml); the app's safety client copies its Zod from there.
+
+## Layout
+
+| Path | What it is |
+| :-- | :-- |
+| `compose.yaml` | The four services and their networks (EPI §6.1) |
+| `gateway/Caddyfile` | The only HTTP surface: bearer check, routing, typed errors |
+| `gateway/tls/` | Production certificate and key (git-ignored; empty in development) |
+| `safety-api/` | FastAPI app, Dockerfile, pinned `requirements.txt` |
+| `clamav/clamd.conf` | clamd limits (EPI §6.4) |
+| `contract/openapi.yaml` | The route contract |
+| `tests/` | pytest suite |
+
+## Routes
+
+| Route | Engine | Auth |
+| :-- | :-- | :-- |
+| `GET /healthz` | safety-api; answers `{"ok": true}` only | none |
+| `POST /scan/file` | ClamAV via `zINSTREAM` | bearer |
+| `POST /screen/image` | NudeNet + Tesseract OCR | bearer |
+| `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR | bearer |
+| `POST /presidio/analyzer/analyze` | presidio-analyzer `/analyze`, proxied unchanged | bearer |
+
+Verdict responses carry `{verdict, scores, model, version, ms}`. Errors are a typed
+`{error, message, retryable}` with a non-2xx status, never 200. The Presidio route returns
+Presidio's own shape (offsets and scores, never matched text).
+
+The routes are scaffolded in N0: only `/healthz` answers so far. `/scan/file` lands in N2,
+`/screen/*` in N3 and the Presidio recognisers in N4.
+
+## Run locally
+
+Needs Docker with the compose plugin.
+
+1. Create the env file and set a real token:
+
+   ```bash
+   cp .env.safety.example .env.safety
+   ```
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+   Paste the output as `SAFETY_NODE_TOKEN` in `.env.safety`. Leave `SAFETY_NODE_BIND_IP=127.0.0.1`.
+2. Check the config resolves:
+
+   ```bash
+   docker compose --env-file .env.safety config --quiet
+   ```
+
+3. Start the node. The first start downloads the ClamAV signatures (a few minutes) and
+   presidio-analyzer loads its spaCy model (about 2 GB of RAM):
+
+   ```bash
+   docker compose --env-file .env.safety up -d --build
+   ```
+
+4. Check it answers:
+
+   ```bash
+   curl -s http://127.0.0.1:8443/healthz
+   ```
+
+5. Point the app at it in Projective's `.env.local`: `SAFETY_NODE_URL=http://127.0.0.1:8443` and
+   the same `SAFETY_NODE_TOKEN`.
+
+Stop with `docker compose --env-file .env.safety down`. Add `-v` to drop the ClamAV signature
+volume as well.
+
+## Environment
+
+Only two keys come from `.env.safety`. Compose refuses to start if either is unset, so the
+gateway can never run with an empty token.
+
+| Variable | Set in | Used by | Meaning |
+| :-- | :-- | :-- | :-- |
+| `SAFETY_NODE_TOKEN` | `.env.safety` | gateway | The bearer every caller sends as `Authorization: Bearer <token>`. 32 random bytes, hex. The app holds the same value. |
+| `SAFETY_NODE_BIND_IP` | `.env.safety` | gateway port | The host interface port 8443 is published on. `127.0.0.1` in development; the private-link IP (VPC, WireGuard or Tailscale) in production. Never `0.0.0.0`. |
+| `CLAMD_HOST` | `compose.yaml` | safety-api | clamd's host on the internal network (`clamav`). |
+| `CLAMD_PORT` | `compose.yaml` | safety-api | clamd's TCP port (`3310`). Not published. |
+| `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). |
+| `PORT` | `compose.yaml` | presidio-analyzer | The analyzer's listen port (`3000`). Not published. |
+| `LOG_LEVEL` | `compose.yaml` | presidio-analyzer | `WARNING`, so request text never reaches a log. |
+
+## Data handling
+
+- No volume holds content. `clamav_db` holds signatures only; safety-api's root filesystem is
+  read-only and its scratch space is a 256 MB tmpfs.
+- Logs carry the request id, verdict, latency and model version only. Caddy has no access log,
+  uvicorn runs with `--no-access-log`, Presidio logs at `WARNING`, and clamd keeps no log file.
+- `safety_internal` has no route to the internet. Only clamav also joins `updates`, so freshclam
+  can reach the signature mirror. Only the gateway joins `edge`, which carries its published port.
+- Every image is pinned by digest and every Python package with `==`. Models are fetched when the
+  image is built, never at runtime.
+
+## Develop
+
+```bash
+python -m venv .venv
+```
+
+Activate it, then:
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+```bash
+pytest
+```
+
+```bash
+ruff check .
+```
+
+Validate the gateway config before each deploy:
+
+```bash
+docker compose --env-file .env.safety.example run --rm --no-deps gateway caddy validate --config /etc/caddy/Caddyfile
+```
+
+## Where this differs from the EPI §6.1 reference
+
+- **Routes** follow the node work order (`/scan/file`, `/screen/image`, `/screen/video`), not EPI's
+  `/v1/files/scan` and `/v1/images/screen`. Shapes follow EPI §6.2–§6.4, inside the shared
+  verdict envelope: EPI's `elapsed_ms` is `ms`, its `models` / `engine` objects are `version`,
+  and its `categories` / `text_entities` sit in `scores`.
+- **A bad token gets a typed 401**, not EPI's bare 404.
+- **Only `/presidio/analyzer/analyze`** reaches Presidio, not the whole `/presidio/analyzer/*` tree.
+- **presidio-anonymizer is not deployed yet.** EPI §6.2 calls it optional and it has no route in the
+  contract; N4 adds it with one.
+- **The gateway joins an `edge` network.** Docker does not publish ports for a container that is
+  only on an `internal` network, so EPI's compose could not be reached from the host. As a result,
+  the gateway has outbound access through `edge`, where EPI says "none". Closing that needs a
+  `DOCKER-USER` iptables rule on the Linux host (Docker's rules bypass ufw); it belongs in the H3
+  deploy steps and must be tested there.
+- **`clamd.conf` keeps the image's `LocalSocket` and `User`.** The mounted file replaces the
+  image default, and the image's `/init` waits for that socket.

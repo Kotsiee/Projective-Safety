@@ -1,0 +1,65 @@
+# projective-safety (EPI §6.1). Run: docker compose --env-file .env.safety up -d
+# .env.safety is never committed; .env.safety.example lists every key.
+name: projective-safety
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  gateway:
+    <<: *defaults
+    image: caddy:2.11.7@sha256:5e5286cb37d44086d651a5363f05f43a692ce4d649d88fb1bd844579f45fa9e8
+    ports:
+      - "${SAFETY_NODE_BIND_IP:?set SAFETY_NODE_BIND_IP in .env.safety}:8443:8443"
+    environment:
+      # :? refuses to start with an empty token, which would accept "Bearer " as valid.
+      SAFETY_NODE_TOKEN: ${SAFETY_NODE_TOKEN:?set SAFETY_NODE_TOKEN in .env.safety}
+    volumes:
+      - ./gateway/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./gateway/tls:/etc/caddy/tls:ro # production only: the node certificate and key
+    networks: [safety_internal, edge]
+    depends_on: [presidio-analyzer, safety-api]
+
+  presidio-analyzer:
+    <<: *defaults
+    image: mcr.microsoft.com/presidio-analyzer:2.2.362@sha256:286e3fa7f3a7426e775e8564fe1870f1ba8f999d3ab8bbb8cc46a44355d9d6e9
+    environment:
+      PORT: "3000"
+      LOG_LEVEL: WARNING # request text never reaches a log
+    mem_limit: 2560m
+    networks: [safety_internal]
+
+  safety-api:
+    <<: *defaults
+    build: ./safety-api
+    read_only: true
+    tmpfs: ["/tmp:size=256m"]
+    environment:
+      CLAMD_HOST: clamav
+      CLAMD_PORT: "3310"
+      MAX_UPLOAD_BYTES: "67108864" # 64 MiB: above the largest bucket limit (50 MiB)
+    mem_limit: 2048m
+    networks: [safety_internal]
+    depends_on: [clamav]
+
+  clamav:
+    <<: *defaults
+    image: clamav/clamav:1.5.4@sha256:bda39705e291105049c3936e2803ac90b955172af8030f94f05dce1252df6c6d
+    volumes:
+      - ./clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+      - clamav_db:/var/lib/clamav # signatures only; never scanned content
+    mem_limit: 3072m
+    networks: [safety_internal, updates] # `updates` exists only so freshclam can reach the mirror
+
+networks:
+  safety_internal:
+    internal: true # no route to the internet
+  edge: {} # carries the published gateway port; Docker does not publish ports on internal-only networks
+  updates: {}
+
+volumes:
+  clamav_db: {}

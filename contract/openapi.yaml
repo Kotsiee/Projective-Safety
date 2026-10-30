@@ -1,0 +1,413 @@
+openapi: 3.1.0
+info:
+  title: projective-safety
+  version: 0.1.0
+  description: |
+    The private content-safety node for Projective (EPI §6). Every route sits behind the Caddy
+    gateway on the private link. Nothing the node receives is kept after it answers, and no
+    content or PII is logged.
+
+    Verdict responses share one envelope: `verdict`, `scores`, `model`, `version`, `ms`.
+    `scores` carries the route's evidence (what the app stores as `scores jsonb`), `version`
+    carries every component version (what the app stores as `model_versions jsonb`).
+
+    A verdict is only ever answered with 200. Every failure is a typed `Error` with a non-2xx
+    status; `503` is retryable and the app fails closed on it for malware and publication.
+servers:
+  - url: http://127.0.0.1:8443
+    description: Local development (plain HTTP, loopback only)
+  - url: https://{privateHost}:8443
+    description: Production, private link only
+    variables:
+      privateHost:
+        default: safety.internal
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Liveness. Unauthenticated, and reveals nothing beyond `ok`.
+      security: []
+      responses:
+        "200":
+          description: The node is up.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /scan/file:
+    post:
+      operationId: scanFile
+      summary: ClamAV scan of one file (EPI §6.4)
+      description: |
+        The body is streamed to clamd with `zINSTREAM` and never written to disk. `stream: OK`
+        maps to `clean`, `… FOUND` to `infected`. clamd's size limit maps to `413`; a socket error
+        or clamd being down maps to `503`.
+      parameters:
+        - name: X-Content-SHA256
+          in: header
+          required: true
+          description: Hex SHA-256 of the body; the node refuses a mismatch with `400`.
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{64}$"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+              maxLength: 67108864
+      responses:
+        "200":
+          description: Scanned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileScanVerdict"
+              example:
+                verdict: infected
+                signature: Win.Test.EICAR_HDB-1
+                scores: {}
+                model: clamav
+                version:
+                  clamav: "1.5.4"
+                  db_version: "27806"
+                  db_time: "2026-10-29T03:12:00Z"
+                ms: 38
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /screen/image:
+    post:
+      operationId: screenImage
+      summary: NudeNet + OCR publication gate for one still (EPI §6.3)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image, purpose]
+              properties:
+                image:
+                  type: string
+                  contentMediaType: image/*
+                  description: The decoded PNG/WebP of the original, longest edge ≤ 1280 px.
+                purpose:
+                  $ref: "#/components/schemas/Purpose"
+            encoding:
+              image:
+                contentType: image/png, image/webp
+      responses:
+        "200":
+          description: Screened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaVerdict"
+              example:
+                verdict: flagged
+                scores:
+                  frames: 1
+                  categories: [{ label: FEMALE_BREAST_EXPOSED, score: 0.81, frame: 0 }]
+                  text_entities: [{ entity_type: PHONE_NUMBER, score: 0.74, frame: 0 }]
+                model: nudenet+ocr
+                version:
+                  nudenet: "3.4.2 / 320n"
+                  ocr: "presidio-image-redactor 0.0.57 + tesseract 5.3.0"
+                ms: 412
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /screen/video:
+    post:
+      operationId: screenVideo
+      summary: NudeNet + OCR over sampled frames of a video or GIF (EPI §6.3)
+      description: |
+        The node samples frames with ffmpeg into tmpfs, screens each, and deletes them before it
+        answers. The verdict is the worst over all frames; each finding names its frame index.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video, purpose]
+              properties:
+                video:
+                  type: string
+                  contentMediaType: video/*
+                  description: The video or animated GIF, at most 64 MiB.
+                purpose:
+                  $ref: "#/components/schemas/Purpose"
+      responses:
+        "200":
+          description: Screened.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MediaVerdict"
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /presidio/analyzer/analyze:
+    post:
+      operationId: presidioAnalyze
+      summary: Tier 3 leakage scoring, proxied unchanged to presidio-analyzer `/analyze` (EPI §6.2)
+      description: |
+        A straight reverse proxy, so the body is Presidio's own shape, not the verdict envelope.
+        Projective's recognisers travel per request as `ad_hoc_recognizers`. The response holds
+        offsets and scores only, never the matched text.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnalyzeRequest"
+      responses:
+        "200":
+          description: Findings over `score_threshold`; empty when none.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RecognizerResult"
+        "400":
+          description: Presidio rejected the request (its own error body).
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: "`Authorization: Bearer ${SAFETY_NODE_TOKEN}`, checked at the gateway."
+
+  responses:
+    InvalidRequest:
+      description: The request is malformed (missing field, bad hash, undecodable bytes).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or wrong bearer token.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: The body exceeds the route's limit (or clamd's `StreamMaxLength`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnsupportedMediaType:
+      description: The bytes are not a decodable image or video.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: An engine is down or timed out. Retryable; the app fails closed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Health:
+      type: object
+      required: [ok]
+      additionalProperties: false
+      properties:
+        ok: { type: boolean }
+
+    Error:
+      type: object
+      required: [error, message, retryable]
+      additionalProperties: false
+      properties:
+        error:
+          type: string
+          enum:
+            - invalid_request
+            - unauthorized
+            - payload_too_large
+            - unsupported_media_type
+            - engine_unavailable
+            - internal
+        message:
+          type: string
+          description: Person-readable; never echoes the payload.
+        retryable: { type: boolean }
+
+    Purpose:
+      type: string
+      enum: [avatar, showcase, catalogue, public_asset]
+
+    VerdictEnvelope:
+      type: object
+      required: [verdict, scores, model, version, ms]
+      properties:
+        verdict: { type: string }
+        scores: { type: object }
+        model:
+          type: string
+          description: The engine(s) that produced the verdict.
+        version:
+          type: object
+          description: Every component version, for auditing a disputed verdict.
+          additionalProperties: { type: string }
+        ms:
+          type: integer
+          minimum: 0
+          description: Time spent scoring, in milliseconds.
+
+    FileScanVerdict:
+      allOf:
+        - $ref: "#/components/schemas/VerdictEnvelope"
+        - type: object
+          required: [signature]
+          properties:
+            verdict:
+              type: string
+              enum: [clean, infected]
+            signature:
+              type: [string, "null"]
+              description: The matched ClamAV signature; null when clean.
+            scores:
+              type: object
+              maxProperties: 0
+              description: ClamAV is signature-based and has no scores; always `{}`.
+            model: { const: clamav }
+            version:
+              type: object
+              required: [clamav, db_version, db_time]
+              properties:
+                clamav: { type: string }
+                db_version: { type: string }
+                db_time:
+                  type: string
+                  format: date-time
+                  description: The app warns when this is older than 24 h.
+
+    MediaVerdict:
+      allOf:
+        - $ref: "#/components/schemas/VerdictEnvelope"
+        - type: object
+          properties:
+            verdict:
+              type: string
+              enum: [clean, flagged]
+            scores:
+              type: object
+              required: [frames, categories, text_entities]
+              properties:
+                frames:
+                  type: integer
+                  minimum: 1
+                  description: Frames screened; 1 for a still.
+                categories:
+                  type: array
+                  description: NudeNet labels at or over their threshold.
+                  items:
+                    type: object
+                    required: [label, score, frame]
+                    properties:
+                      label: { type: string }
+                      score: { type: number, minimum: 0, maximum: 1 }
+                      frame: { type: integer, minimum: 0 }
+                text_entities:
+                  type: array
+                  description: OCR contact entities at or over their threshold; types and scores only.
+                  items:
+                    type: object
+                    required: [entity_type, score, frame]
+                    properties:
+                      entity_type: { type: string }
+                      score: { type: number, minimum: 0, maximum: 1 }
+                      frame: { type: integer, minimum: 0 }
+            ocr_text:
+              type: array
+              description: |
+                Tesseract text per frame, returned for the app's Tier 1/2 text checks. Never logged.
+              items: { type: string }
+
+    AnalyzeRequest:
+      type: object
+      required: [text, language]
+      properties:
+        text:
+          type: string
+          description: The normalised message body (NFKC, zero-width stripped, confusables folded).
+        language:
+          type: string
+          default: en
+        score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+        entities:
+          type: array
+          items: { type: string }
+        ad_hoc_recognizers:
+          type: array
+          items:
+            type: object
+            required: [name, supported_language, supported_entity, patterns]
+            properties:
+              name: { type: string }
+              supported_language: { type: string }
+              supported_entity: { type: string }
+              patterns:
+                type: array
+                items:
+                  type: object
+                  required: [name, regex, score]
+                  properties:
+                    name: { type: string }
+                    regex: { type: string }
+                    score: { type: number, minimum: 0, maximum: 1 }
+              context:
+                type: array
+                items: { type: string }
+
+    RecognizerResult:
+      type: object
+      required: [entity_type, start, end, score]
+      properties:
+        entity_type: { type: string }
+        start: { type: integer, minimum: 0 }
+        end: { type: integer, minimum: 0 }
+        score: { type: number, minimum: 0, maximum: 1 }

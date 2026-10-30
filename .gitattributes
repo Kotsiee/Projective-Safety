@@ -1,0 +1,2 @@
+# Config files are bind-mounted into Linux containers; keep LF on Windows checkouts too.
+* text=auto eol=lf

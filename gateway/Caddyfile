@@ -1,0 +1,53 @@
+# The node's only HTTP surface (EPI §6.1). Development serves plain HTTP; production adds the tls
+# line. Access logging stays off: no `log` directive. Validate with `caddy validate` before deploy.
+{
+	auto_https off
+}
+
+:8443 {
+	# tls /etc/caddy/tls/node.crt /etc/caddy/tls/node.key   # production
+
+	# shortcut: Caddy's header matcher is a plain string compare, not constant-time; N1 moves the
+	# check to a constant-time compare (forward_auth to safety-api, hmac.compare_digest).
+	@unauthorised not header Authorization "Bearer {$SAFETY_NODE_TOKEN}"
+	@safety_api path /scan/file /screen/image /screen/video
+
+	# `route` keeps directives in written order, so the 401 runs before any proxy.
+	route {
+		handle /healthz {
+			reverse_proxy safety-api:8080
+		}
+		handle @unauthorised {
+			header Content-Type application/json
+			respond `{"error":"unauthorized","message":"Missing or invalid bearer token.","retryable":false}` 401
+		}
+		request_body {
+			max_size 64MB
+		}
+		handle /presidio/analyzer/analyze {
+			uri strip_prefix /presidio/analyzer
+			reverse_proxy presidio-analyzer:3000
+		}
+		handle @safety_api {
+			reverse_proxy safety-api:8080
+		}
+		handle {
+			header Content-Type application/json
+			respond `{"error":"invalid_request","message":"Unknown route.","retryable":false}` 404
+		}
+	}
+
+	# Gateway-raised errors (oversized body, unreachable engine) keep the typed Error shape.
+	handle_errors 413 {
+		header Content-Type application/json
+		respond `{"error":"payload_too_large","message":"The body exceeds the route limit.","retryable":false}` 413
+	}
+	handle_errors 502 503 504 {
+		header Content-Type application/json
+		respond `{"error":"engine_unavailable","message":"An engine is unavailable.","retryable":true}` 503
+	}
+	handle_errors {
+		header Content-Type application/json
+		respond `{"error":"internal","message":"Gateway error.","retryable":false}` 500
+	}
+}
