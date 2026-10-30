@@ -48,7 +48,7 @@ Presidio's own shape (offsets and scores, never matched text).
 - **Server timeouts:** 10 s to read headers, 60 s to read a body, 180 s for the whole exchange.
 - Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
 
-`/healthz` and `/scan/file` answer (N2). `/screen/*` lands in N3 and the anonymizer and the Tier 3 corpus in N4.
+Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the Presidio routes (N4).
 
 ## Malware scan (`/scan/file`)
 
@@ -64,6 +64,31 @@ Presidio's own shape (offsets and scores, never matched text).
 - **Signature age.** Cisco publishes `daily` about once a day, so a fully updated node can show
   `db_age_s` just over 24 h. EPI §6.4's 24 h staleness alert would fire on a healthy node; the
   app's threshold (prompt A3) belongs nearer 48 h.
+
+## Publication gate (`/screen/*`)
+
+- Send multipart `purpose` plus `image` (a decoded PNG or WebP) or `video` (MP4/MOV,
+  Matroska/WebM or GIF). The gateway caps them at 8 MiB / 15 s and 64 MiB / 110 s.
+- **Images** are re-decoded with Pillow. More than `MAX_IMAGE_PIXELS` is refused with 413 before
+  a pixel is decoded (the decompression-bomb guard). An animated image gets 415 and belongs on
+  `/screen/video`.
+- **Video and GIF** follow ruling T2: one frame every 2 s from the first, spread wider so a long
+  video still fits in 30, and the last frame always (a separate pass over the final 3 s). Only the
+  first video stream is screened. A video with no known duration gets 415, because sampling only
+  its start would let the rest through. ffmpeg reads local files through the mov, matroska and gif
+  demuxers only: no playlists, concat or network protocols.
+- **Each frame** goes through NudeNet 320n and Tesseract. OCR text goes to presidio-analyzer for
+  built-in entities only (no custom recognisers, Decision #345 (d)). The verdict is the worst
+  frame. `ocr_text` comes back for the app's Tier 1/2 checks and is never logged. OCR or the
+  analyzer down, or the budget (12 s / 100 s) spent, gets a typed 503.
+- **Thresholds** (Decision #345 (e)): the app sends its `moderation_image_thresholds` platform
+  param as an optional JSON form field. When sent, it replaces the node's defaults entirely; when
+  absent, `MODERATION_IMAGE_THRESHOLDS` applies. An unknown key or a value outside 0–1 gets 400.
+- **Phone numbers under the default threshold.** Presidio's phone recogniser scores 0.4 unless a
+  context word (phone, mobile, telephone; not "call") comes before the number. EPI §6.3's 0.60
+  therefore misses most numbers in an image. The app's Tier 1/2 over `ocr_text` still catches
+  them; lowering `PHONE_NUMBER` in the platform param is the owner's call.
+- Files exist only on tmpfs, inside a temporary directory that is gone before the answer.
 
 ## Tier 3 (Presidio)
 
@@ -135,6 +160,10 @@ gateway can never run with an empty token.
 | `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). Must not exceed clamd's `StreamMaxLength` (64M): clamd's own limit resets the socket, which can turn a 413 into a 503. A test enforces it. |
 | `PORT` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | Each one's listen port (`3000`). Not published. |
 | `LOG_LEVEL` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | `WARNING`, so request text never reaches a log. |
+| `MODERATION_IMAGE_THRESHOLDS` | optional, unset | safety-api | The node's default thresholds, as JSON of NudeNet label or OCR entity type → 0–1, the same shape as the per-request field. Unset means the EPI §6.3 values: genitalia and anus exposed 0.45; breast and buttocks exposed 0.60; `EMAIL_ADDRESS`, `PHONE_NUMBER`, `URL`, `CREDIT_CARD`, `IBAN_CODE` 0.60. A label left out is ignored. An unknown label stops the service at startup. |
+| `FRAME_EVERY_S` | optional, unset | safety-api | Seconds between sampled frames: 2 (ruling T2). |
+| `MAX_FRAMES` | optional, unset | safety-api | Most frames screened per video, the first and last included: 30 (ruling T2). At least 2. |
+| `MAX_IMAGE_PIXELS` | optional, unset | safety-api | Largest image or video frame, in pixels: 16777216 (4096 × 4096). Larger gets 413 before decoding. |
 
 ## Data handling
 
@@ -171,6 +200,19 @@ pytest -m "not integration"
 The scan tests run on a fake clamd. To run them on a real one, publish clamd's 3310 with a local
 compose override and set `CLAMD_TEST_ADDR=127.0.0.1:3310` before `pytest tests/test_clamav.py`.
 
+The screening tests mock NudeNet and Tesseract. The real-NudeNet, Tesseract and ffmpeg tests skip
+unless those are installed, so run them inside the safety-api image:
+
+```bash
+docker build -t projective-safety/safety-api:test safety-api
+```
+
+```bash
+docker run --rm --user root -e SAFETY_NODE_TOKEN=test-token -v "$PWD:/src" -w /src --entrypoint sh projective-safety/safety-api:test -c "pip install -q -r requirements-dev.txt && python -m pytest -p no:cacheprovider tests/test_screen.py"
+```
+
+Rebuild the fixtures with `python tests/fixtures/make_fixtures.py`.
+
 Everything, including the live gateway tests. These bring up the whole stack as compose project
 `projective-safety-it` on `127.0.0.1:8443`, so stop anything else on that port first. The first
 run downloads the ClamAV signatures and takes a few minutes; later runs reuse the volume:
@@ -206,3 +248,9 @@ docker compose --env-file .env.safety.example run --rm --no-deps gateway caddy v
   deploy steps and must be tested there.
 - **`clamd.conf` keeps the image's `LocalSocket` and `User`.** The mounted file replaces the
   image default, and the image's `/init` waits for that socket.
+- **OCR entities come from the presidio-analyzer service**, not an in-process Presidio Image
+  Redactor, so safety-api carries no second spaCy model (about 1 GB of RAM). The engines are the
+  same: Tesseract, then Presidio Analyzer.
+- **The node samples video frames itself** (ruling T2: one per 2 s, at most 30, the first and
+  last). EPI §6.3 has the app send up to 16 `frames[]`. The work order's "1 fps, max 60" is
+  superseded by the ruling.

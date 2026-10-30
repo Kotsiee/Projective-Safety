@@ -6,12 +6,15 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Annotated, BinaryIO
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
+from PIL import Image
 
-from app import auth, clamd
+from app import auth, clamd, screen
 from app.errors import error
 
 app = FastAPI(title="projective-safety", docs_url=None, redoc_url=None, openapi_url=None)
@@ -93,3 +96,62 @@ async def scan_file(request: Request) -> dict | JSONResponse:
         "version": engine,
         "ms": ms,
     }
+
+
+_PURPOSES = ("avatar", "showcase", "catalogue", "public_asset")
+
+
+def _screen_upload(
+    kind: str,
+    request: Request,
+    upload: UploadFile | None,
+    purpose: str,
+    frames_of: Callable[[BinaryIO], list[Image.Image]],
+    budget_s: float,
+    thresholds: str | None,
+) -> dict | JSONResponse:
+    if upload is None or purpose not in _PURPOSES:
+        return error(400, "invalid_request", f"Send the `{kind}` file and a `purpose` ({', '.join(_PURPOSES)}).")
+    if upload.size is not None and upload.size > MAX_UPLOAD_BYTES:
+        return error(413, "payload_too_large", "The upload exceeds the screening limit.")
+    try:  # Decision #345 (e): the app's moderation_image_thresholds when sent, else the node's defaults
+        limits = screen.parse_thresholds(thresholds) if thresholds else screen.THRESHOLDS
+    except ValueError:
+        message = "`moderation_image_thresholds` must map known NudeNet labels or OCR entity types to 0–1."
+        return error(400, "invalid_request", message)
+    rid, started = _request_id(request), time.perf_counter()
+    try:
+        result = screen.screen(frames_of(upload.file), deadline=started + budget_s, limits=limits)
+        result |= {"version": screen.versions(), "ms": _ms(started)}
+    except screen.Refused as refused:
+        log.warning("screen_%s request_id=%s verdict=refused status=%d ms=%d", kind, rid, refused.args[0], _ms(started))
+        return error(*refused.args)
+    log.info(
+        "screen_%s request_id=%s verdict=%s frames=%d ms=%d nudenet=%s",
+        *(kind, rid, result["verdict"], result["scores"]["frames"], result["ms"], result["version"]["nudenet"]),
+    )
+    return result
+
+
+# Sync routes: NudeNet, Tesseract and ffmpeg are CPU-bound, so FastAPI runs them in its threadpool.
+# Each budget sits inside the gateway's response timeout (15 s and 110 s).
+@app.post("/screen/image", response_model=None)
+def screen_image(
+    request: Request,
+    image: Annotated[UploadFile | None, File()] = None,
+    purpose: Annotated[str, Form()] = "",
+    moderation_image_thresholds: Annotated[str | None, Form()] = None,
+) -> dict | JSONResponse:
+    return _screen_upload(
+        "image", request, image, purpose, lambda f: [screen.decode_image(f.read())], 12, moderation_image_thresholds
+    )
+
+
+@app.post("/screen/video", response_model=None)
+def screen_video(
+    request: Request,
+    video: Annotated[UploadFile | None, File()] = None,
+    purpose: Annotated[str, Form()] = "",
+    moderation_image_thresholds: Annotated[str | None, Form()] = None,
+) -> dict | JSONResponse:
+    return _screen_upload("video", request, video, purpose, screen.sample_frames, 100, moderation_image_thresholds)

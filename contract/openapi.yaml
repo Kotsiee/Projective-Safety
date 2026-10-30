@@ -123,6 +123,11 @@ paths:
     post:
       operationId: screenImage
       summary: NudeNet + OCR publication gate for one still (EPI §6.3)
+      description: |
+        Pillow re-decodes the still. More than `MAX_IMAGE_PIXELS` (16 MP by default) is refused
+        with `413` before any pixel is decoded, and an animated image with `415` (send it to
+        `/screen/video`). OCR text entities are Presidio built-ins only; the app also runs
+        `ocr_text` through Tier 1/2.
       requestBody:
         required: true
         content:
@@ -137,6 +142,8 @@ paths:
                   description: The decoded PNG/WebP of the original, longest edge ≤ 1280 px.
                 purpose:
                   $ref: "#/components/schemas/Purpose"
+                moderation_image_thresholds:
+                  $ref: "#/components/schemas/ImageThresholds"
             encoding:
               image:
                 contentType: image/png, image/webp
@@ -153,10 +160,12 @@ paths:
                   frames: 1
                   categories: [{ label: FEMALE_BREAST_EXPOSED, score: 0.81, frame: 0 }]
                   text_entities: [{ entity_type: PHONE_NUMBER, score: 0.74, frame: 0 }]
+                ocr_text: ["CALL ME 07911 123456"]
                 model: nudenet+ocr
                 version:
-                  nudenet: "3.4.2 / 320n"
-                  ocr: "presidio-image-redactor 0.0.57 + tesseract 5.3.0"
+                  nudenet: "3.4.2/320n"
+                  tesseract: "5.5.0"
+                  ffmpeg: "7.1.5-0+deb13u1"
                 ms: 412
         "400":
           $ref: "#/components/responses/InvalidRequest"
@@ -176,6 +185,11 @@ paths:
       description: |
         The node samples frames with ffmpeg into tmpfs, screens each, and deletes them before it
         answers. The verdict is the worst over all frames; each finding names its frame index.
+
+        Sampling follows ruling T2: one frame every `FRAME_EVERY_S` (2 s) from the first, spread
+        wider when needed so a long video still fits `MAX_FRAMES` (30), and the last frame always.
+        Only the first video stream is screened. Only MP4/MOV, Matroska/WebM and GIF are read;
+        anything else, or a video with no known duration, gets `415`.
       requestBody:
         required: true
         content:
@@ -190,6 +204,8 @@ paths:
                   description: The video or animated GIF, at most 64 MiB.
                 purpose:
                   $ref: "#/components/schemas/Purpose"
+                moderation_image_thresholds:
+                  $ref: "#/components/schemas/ImageThresholds"
       responses:
         "200":
           description: Screened.
@@ -298,7 +314,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PayloadTooLarge:
-      description: The body exceeds the route's limit (or clamd's `StreamMaxLength`).
+      description: The body exceeds the route's limit (or clamd's `StreamMaxLength`), or an image or video frame exceeds the pixel limit.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -413,14 +429,63 @@ components:
                   format: date-time
                   description: The app warns when this is older than 24 h.
 
+    ImageThresholds:
+      type: string
+      contentMediaType: application/json
+      description: |
+        Optional (Decision #345 (e)): the app's `moderation_image_thresholds` platform param as a
+        JSON form field, mapping a NudeNet label or OCR entity type to a threshold. When sent, it
+        replaces the node's defaults entirely, and a label it leaves out is ignored. When absent,
+        the node uses `MODERATION_IMAGE_THRESHOLDS` (the EPI §6.3 values). An unknown key, a value
+        outside 0–1 or invalid JSON gets `400`. Custom `PJ_*` entities are not accepted: the node
+        runs Presidio built-ins only, and the app checks `ocr_text` with Tier 1/2.
+      contentSchema:
+        type: object
+        propertyNames:
+          enum:
+            - FEMALE_GENITALIA_COVERED
+            - FACE_FEMALE
+            - BUTTOCKS_EXPOSED
+            - FEMALE_BREAST_EXPOSED
+            - FEMALE_GENITALIA_EXPOSED
+            - MALE_BREAST_EXPOSED
+            - ANUS_EXPOSED
+            - FEET_EXPOSED
+            - BELLY_COVERED
+            - FEET_COVERED
+            - ARMPITS_COVERED
+            - ARMPITS_EXPOSED
+            - FACE_MALE
+            - BELLY_EXPOSED
+            - MALE_GENITALIA_EXPOSED
+            - ANUS_COVERED
+            - FEMALE_BREAST_COVERED
+            - BUTTOCKS_COVERED
+            - EMAIL_ADDRESS
+            - PHONE_NUMBER
+            - URL
+            - CREDIT_CARD
+            - IBAN_CODE
+            - CRYPTO
+        additionalProperties: { type: number, minimum: 0, maximum: 1 }
+
     MediaVerdict:
       allOf:
         - $ref: "#/components/schemas/VerdictEnvelope"
         - type: object
+          required: [ocr_text]
           properties:
             verdict:
               type: string
               enum: [clean, flagged]
+            model: { const: nudenet+ocr }
+            version:
+              type: object
+              required: [nudenet, tesseract, ffmpeg]
+              properties:
+                nudenet: { type: string }
+                tesseract: { type: string }
+                ffmpeg: { type: string }
             scores:
               type: object
               required: [frames, categories, text_entities]
