@@ -135,6 +135,11 @@ async def _scan(request: Request, limit: int, timeout: float, kind: str) -> dict
     flags = []
     if signature and signature.startswith(clamd.MACROS):  # AV-5: admitted privately, flagged, never published
         signature, flags = None, ["macros"]
+    elif signature and signature.startswith(clamd.ENCRYPTED):
+        # #662: clamd could not read inside a password-protected file, so it is admitted with a flag the
+        # app warns about before anyone downloads it, never as a plain `clean`. HeuristicScanPrecedence
+        # no lets real malware in its readable parts outrank this and answer `infected` instead.
+        signature, flags = None, ["encrypted"]
     verdict = "infected" if signature else "clean"
     ms = _ms(started)
     log.info(

@@ -72,6 +72,13 @@ Presidio routes (N4) and `/scan/large` (N10, with the app's MARKETPLACE SC9 phas
   (`Heuristics.OLE2.ContainsMacros.VBA` or `.XLM`) is `clean` with `flags: ["macros"]`; the app
   admits it privately and never publishes it. `HeuristicScanPrecedence no` makes real malware in
   the same file answer `infected` instead.
+- **Password-protected files** (Projective #662). `AlertEncrypted yes` makes clamd raise
+  `Heuristics.Encrypted.*` (Zip, RAR, 7Zip, PDF and others) for an archive or document it could not
+  read inside. That is `clean` with `flags: ["encrypted"]`, never a plain `clean`: the app admits it
+  and warns whoever downloads it. Real malware in a readable member still answers `infected`. clamd
+  reports one heuristic per scan, so a file carries at most one flag. **Deploy order:** the app must
+  accept the `encrypted` flag before the node sends it, because the app reads a flag it does not know
+  as a broken answer and fails closed.
 - clamd down, slower than 50 s or answering an error gets a typed 503 (`retryable: true`), and the
   app fails closed. 50 s sits under the gateway's 60 s timeout.
 - **Signature age.** Cisco publishes `daily` about once a day, so a fully updated node can show

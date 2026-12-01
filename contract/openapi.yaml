@@ -74,6 +74,11 @@ paths:
         Ruling AV-5: a macro-bearing Office file (`Heuristics.OLE2.ContainsMacros.*`) is `clean`
         with `flags: ["macros"]`. The app admits it privately and never publishes it. Real malware
         in the same file outranks the macro match and answers `infected`.
+
+        Projective #662: a password-protected archive or document (`Heuristics.Encrypted.*`) is
+        `clean` with `flags: ["encrypted"]`: clamd could not read what is inside it, so it is never
+        a plain `clean`. The app warns whoever downloads it. Real malware in its readable parts
+        outranks the match and answers `infected`.
       parameters:
         - name: X-Request-Id
           in: header
@@ -582,11 +587,13 @@ components:
               type: array
               uniqueItems: true
               description: |
-                Findings that admit the file but bar publication. `macros`: macro-bearing Office
-                file (ruling AV-5).
+                Findings that admit the file with a caveat. `macros`: a macro-bearing Office file
+                (ruling AV-5; the app bars its publication). `encrypted`: a password-protected
+                archive or document clamd could not read inside (Projective #662; the app warns
+                before a download). clamd reports one heuristic per scan, so at most one flag is set.
               items:
                 type: string
-                enum: [macros]
+                enum: [macros, encrypted]
             scores:
               type: object
               maxProperties: 0

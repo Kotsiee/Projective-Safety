@@ -22,6 +22,60 @@ PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R
 MACRO_DOC = b"\xd0\xcf\x11\xe0fake OLE2 with a VBA project"
 BOMB = b"PK\x03\x04fake archive past MaxScanSize"
 FAKE_LIMIT = 1024 * 1024
+
+
+def _zipcrypto(plain: bytes, password: bytes, check: int) -> bytes:
+    """Traditional PKWARE encryption (APPNOTE 6.1): a 12-byte header whose last byte is `check`, then the data."""
+    table = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
+        table.append(c)
+    keys = [0x12345678, 0x23456789, 0x34567890]
+
+    def crc(value: int, byte: int) -> int:
+        return table[(value ^ byte) & 0xFF] ^ (value >> 8)
+
+    def update(byte: int) -> None:
+        keys[0] = crc(keys[0], byte)
+        keys[1] = ((keys[1] + (keys[0] & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+        keys[2] = crc(keys[2], keys[1] >> 24)
+
+    for byte in password:
+        update(byte)
+    out = bytearray()
+    for byte in bytes(range(1, 12)) + bytes([check]) + plain:
+        temp = (keys[2] | 2) & 0xFFFF
+        out.append(byte ^ (((temp * (temp ^ 1)) >> 8) & 0xFF))
+        update(byte)
+    return bytes(out)
+
+
+def zip_of(*members: tuple[str, bytes, bytes | None]) -> bytes:
+    """A stored ZIP of (name, data, password) members; a member with a password is ZipCrypto-encrypted."""
+    import zlib
+
+    local, central = b"", b""
+    for name, data, password in members:
+        crc = zlib.crc32(data)
+        flag = 1 if password else 0
+        body = _zipcrypto(data, password, crc >> 24) if password else data
+        fields = struct.pack("<HHHHHIII", 20, flag, 0, 0, 0, crc, len(body), len(data))
+        offset = len(local)
+        local += b"PK\x03\x04" + fields + struct.pack("<HH", len(name), 0) + name.encode() + body
+        central += (
+            b"PK\x01\x02" + struct.pack("<H", 20) + fields
+            + struct.pack("<HHHHHII", len(name), 0, 0, 0, 0, 0, offset) + name.encode()
+        )
+    end = struct.pack("<HHHHIIH", 0, 0, len(members), len(members), len(central), len(local), 0)
+    return local + central + b"PK\x05\x06" + end
+
+
+# A real password-protected archive: clamd raises Heuristics.Encrypted.Zip, which the node flags (#662).
+LOCKED_ZIP = zip_of(("brief.txt", b"the client's brief, behind a password\n" * 4, b"projective"))
+# The same, beside a readable member carrying EICAR: the real signature must outrank the heuristic.
+LOCKED_WITH_EICAR = zip_of(("brief.txt", b"locked\n" * 8, b"projective"), ("readme.com", EICAR, None))
 REAL = os.environ.get("CLAMD_TEST_ADDR")
 fake_only = pytest.mark.skipif(bool(REAL), reason="needs the fake clamd")
 client = TestClient(main.app)
@@ -50,6 +104,8 @@ class FakeClamd(socketserver.BaseRequestHandler):
             self.reply(b"stream: Heuristics.OLE2.ContainsMacros.VBA FOUND")
         elif data.startswith(BOMB):
             self.reply(b"stream: Heuristics.Limits.Exceeded.MaxScanSize FOUND")
+        elif data.startswith(b"PK\x03\x04") and data[6] & 1:  # a ZIP whose first member is encrypted
+            self.reply(b"stream: Heuristics.Encrypted.Zip FOUND")
         else:
             self.reply(b"stream: OK")
 
@@ -118,6 +174,37 @@ def test_framing_skips_empty_chunks_and_rejoins_split_input():
 def test_macro_office_file_is_clean_but_flagged():
     body = post(MACRO_DOC).json()
     assert (body["verdict"], body["signature"], body["flags"]) == ("clean", None, ["macros"])
+
+
+def test_the_locked_zip_fixture_is_a_real_encrypted_archive():
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(LOCKED_ZIP)) as archive:
+        (info,) = archive.infolist()
+        assert info.flag_bits & 1  # encrypted
+        assert archive.read(info, pwd=b"projective") == b"the client's brief, behind a password\n" * 4
+
+
+@pytest.mark.parametrize("path", ["/scan/file", "/scan/large"])
+def test_a_password_protected_archive_is_clean_but_flagged(path):
+    # #662: clamd read nothing inside, so the file is never a plain `clean`. Runs against real clamd too.
+    body = post(LOCKED_ZIP, path=path).json()
+    assert (body["verdict"], body["signature"], body["flags"]) == ("clean", None, ["encrypted"])
+
+
+def test_malware_beside_a_locked_member_is_infected():
+    # HeuristicScanPrecedence no: a real signature in the readable member outranks the encrypted heuristic.
+    body = post(LOCKED_WITH_EICAR).json()
+    assert body["verdict"] == "infected"
+    assert "eicar" in body["signature"].lower()
+    assert body["flags"] == []
+
+
+def test_clamd_conf_alerts_on_encrypted_files_and_lets_malware_win():
+    conf = (Path(__file__).resolve().parents[1] / "clamav/clamd.conf").read_text()
+    assert re.search(r"^AlertEncrypted yes$", conf, re.M)
+    assert re.search(r"^HeuristicScanPrecedence no$", conf, re.M)
 
 
 @pytest.mark.parametrize("sha", ["", "abc", "A" * 64])

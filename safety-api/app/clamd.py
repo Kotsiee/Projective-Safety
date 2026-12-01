@@ -12,6 +12,7 @@ SCAN_TIMEOUT_S = 50  # under the gateway's 60 s /scan/file timeout, so the calle
 LARGE_SCAN_TIMEOUT_S = 870  # under the gateway's 900 s /scan/large timeout: a 2 GiB file streams, then scans
 VERSION_TIMEOUT_S = 2
 MACROS = "Heuristics.OLE2.ContainsMacros"  # .VBA and .XLM, raised by AlertOLE2Macros (ruling AV-5)
+ENCRYPTED = "Heuristics.Encrypted."  # .Zip, .RAR, .7Zip, .PDF, ...: raised by AlertEncrypted (Projective #662)
 LIMITS_EXCEEDED = "Heuristics.Limits.Exceeded"  # raised by AlertExceedsMax: part of the input went unscanned
 
 
