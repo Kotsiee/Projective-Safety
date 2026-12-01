@@ -1,5 +1,6 @@
 """safety-api: the node's FastAPI service. Routes land per prompt (N2 scan, N3 screen and remux)."""
 
+import fcntl
 import hashlib
 import logging
 import os
@@ -7,7 +8,8 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, BinaryIO
@@ -28,6 +30,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("safety-api")
 
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", "67108864"))
+# /scan/large: a file sold as a product (MARKETPLACE SC9 phase 2, ruling A7), up to ClamAV's own ceiling
+# (it clamps MaxFileSize to 2147483645 bytes, 3 short of 2 GiB). Its own limit and timeout, so the
+# everyday route keeps its 64 MiB and 60 s.
+MAX_LARGE_UPLOAD_BYTES = int(os.environ.get("MAX_LARGE_UPLOAD_BYTES", "2147483645"))
+# One large scan at a time across the workers (N10): its spool fills clamd's tmpfs. /tmp is this
+# container's own tmpfs (compose), shared by its workers and no one else, and the file holds no data.
+LARGE_SCAN_LOCK = os.environ.get("LARGE_SCAN_LOCK", "/tmp/scan-large.lock")  # noqa: S108
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 
@@ -55,6 +64,43 @@ async def healthz(request: Request) -> dict | JSONResponse:
 
 @app.post("/scan/file", response_model=None)
 async def scan_file(request: Request) -> dict | JSONResponse:
+    return await _scan(request, MAX_UPLOAD_BYTES, clamd.SCAN_TIMEOUT_S, "scan")
+
+
+@app.post("/scan/large", response_model=None)
+async def scan_large(request: Request) -> dict | JSONResponse:
+    """A large file, streamed (chunked is fine): the same scan as /scan/file, bounded by its own limits.
+
+    One at a time (N10): a large file fills clamd's spool, so a second one is refused with a retryable
+    503 before its body is read, and the caller tries again later.
+    """
+    with _large_scan_slot() as slot:
+        if not slot:
+            return error(503, "engine_unavailable", "A large file is already being scanned. Try again shortly.", True)
+        return await _scan(request, MAX_LARGE_UPLOAD_BYTES, clamd.LARGE_SCAN_TIMEOUT_S, "scan_large")
+
+
+@contextmanager
+def _large_scan_slot() -> Iterator[bool]:
+    """The one large-scan slot, across every uvicorn worker: an exclusive flock on a file in the
+    container's /tmp (each open file holds its own lock, so it excludes a second request in the same
+    worker too). Yields False, holding nothing, when another scan has it."""
+    fd = os.open(LARGE_SCAN_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+async def _scan(request: Request, limit: int, timeout: float, kind: str) -> dict | JSONResponse:
     expected = request.headers.get("x-content-sha256", "")
     if not _SHA256.fullmatch(expected):
         return error(400, "invalid_request", "X-Content-SHA256 must be the body's lowercase hex SHA-256.")
@@ -65,30 +111,35 @@ async def scan_file(request: Request) -> dict | JSONResponse:
         nonlocal size
         async for chunk in request.stream():
             size += len(chunk)
-            if size > MAX_UPLOAD_BYTES:
+            if size > limit:
                 raise clamd.StreamTooLarge
             digest.update(chunk)
             yield chunk
 
     try:
-        signature = await clamd.scan(body())
+        signature = await clamd.scan(body(), timeout)
         engine = await clamd.version()
     except clamd.StreamTooLarge:
         return error(413, "payload_too_large", "The file exceeds the scan limit.")
     except clamd.ClamdUnavailable:
-        log.warning("scan request_id=%s verdict=error ms=%d", rid, _ms(started))
+        log.warning("%s request_id=%s verdict=error ms=%d", kind, rid, _ms(started))
         return error(503, "engine_unavailable", "The malware scanner is unavailable.", retryable=True)
     if digest.hexdigest() != expected:
         return error(400, "invalid_request", "The body does not match X-Content-SHA256.")
 
+    if signature and signature.startswith(clamd.LIMITS_EXCEEDED):
+        # AlertExceedsMax: clamd stopped before the end of the file or archive, so part of it went
+        # unscanned. That is never `clean`: the caller hears it is too large to check.
+        log.info("%s request_id=%s verdict=too_large ms=%d", kind, rid, _ms(started))
+        return error(413, "payload_too_large", "The file is too large to scan in full.")
     flags = []
     if signature and signature.startswith(clamd.MACROS):  # AV-5: admitted privately, flagged, never published
         signature, flags = None, ["macros"]
     verdict = "infected" if signature else "clean"
     ms = _ms(started)
     log.info(
-        "scan request_id=%s verdict=%s ms=%d clamav=%s db=%s",
-        *(rid, verdict, ms, engine["clamav"], engine["db_version"]),
+        "%s request_id=%s verdict=%s ms=%d clamav=%s db=%s",
+        *(kind, rid, verdict, ms, engine["clamav"], engine["db_version"]),
     )
     return {
         "verdict": verdict,

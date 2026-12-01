@@ -9,8 +9,10 @@ from datetime import datetime
 HOST = os.environ.get("CLAMD_HOST", "clamav")
 PORT = int(os.environ.get("CLAMD_PORT", "3310"))
 SCAN_TIMEOUT_S = 50  # under the gateway's 60 s /scan/file timeout, so the caller gets this node's typed 503
+LARGE_SCAN_TIMEOUT_S = 870  # under the gateway's 900 s /scan/large timeout: a 2 GiB file streams, then scans
 VERSION_TIMEOUT_S = 2
 MACROS = "Heuristics.OLE2.ContainsMacros"  # .VBA and .XLM, raised by AlertOLE2Macros (ruling AV-5)
+LIMITS_EXCEEDED = "Heuristics.Limits.Exceeded"  # raised by AlertExceedsMax: part of the input went unscanned
 
 
 class ClamdUnavailable(Exception):
@@ -21,9 +23,9 @@ class StreamTooLarge(Exception):
     """The stream passed clamd's StreamMaxLength or the node's MAX_UPLOAD_BYTES."""
 
 
-async def scan(chunks: AsyncIterable[bytes]) -> str | None:
+async def scan(chunks: AsyncIterable[bytes], timeout: float = SCAN_TIMEOUT_S) -> str | None:
     """Stream the chunks through zINSTREAM. Returns the matched signature, or None when clean."""
-    reply = await _call(b"zINSTREAM\0", chunks, SCAN_TIMEOUT_S)
+    reply = await _call(b"zINSTREAM\0", chunks, timeout)
     if reply == "stream: OK":
         return None
     if reply.startswith("stream: ") and reply.endswith(" FOUND"):

@@ -27,6 +27,7 @@ The binding design lives in the Projective repo:
 | :-- | :-- | :-- |
 | `GET /healthz` | safety-api + clamd: `{"ok": true}` when clamd answers, else 503 `{"ok": false}`. A valid bearer adds `details.clamd` (versions, `db_age_s`) | none |
 | `POST /scan/file` | ClamAV via `zINSTREAM` | bearer |
+| `POST /scan/large` | The same scan for a file sold as a product, up to 2147483645 bytes, streamed (chunked is fine); one at a time | bearer |
 | `POST /screen/image` | NudeNet + Tesseract OCR | bearer |
 | `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR. `return_frames=webp` also answers the screened frames | bearer |
 | `POST /remux/video` | ffmpeg `-c copy` into a fresh container: one video and one audio stream, no metadata. Answers the file | bearer |
@@ -48,11 +49,17 @@ file itself.
   the Caddyfile; a test fails if the two drift. Over the cap gets a typed 413. An engine that
   can't be dialled in 2 s, or doesn't answer within its route timeout, gets a typed 503
   (`retryable: true`).
-- **Server timeouts:** 10 s to read headers, 60 s to read a body, 180 s for the whole exchange.
+- **Server timeouts:** 10 s to read headers, 900 s to read a body, 1020 s for the whole exchange.
+  Caddy sets these per server, not per route, so they fit `/scan/large`; every other route keeps its
+  own response timeout, and only an authenticated caller reaches a body read (`forward_auth`
+  answers first).
+- **Lengths.** Every route needs a `Content-Length` (a typed 411 without one) except `/scan/large`,
+  whose `proxy_stream` snippet takes a chunked body: the app streams a large object straight from
+  storage. A declared length over its cap is still refused first, and `max_size` caps a chunked one.
 - Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
 
-Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` and `/remux/video` (N3) and the
-Presidio routes (N4).
+Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` and `/remux/video` (N3), the
+Presidio routes (N4) and `/scan/large` (N10, with the app's MARKETPLACE SC9 phase 2, Decision #659).
 
 ## Malware scan (`/scan/file`)
 
@@ -68,6 +75,27 @@ Presidio routes (N4).
 - **Signature age.** Cisco publishes `daily` about once a day, so a fully updated node can show
   `db_age_s` just over 24 h. EPI §6.4's 24 h staleness alert would fire on a healthy node, so the
   app alerts at 48 h (Decision #345; TRUST SN1 builds the alert).
+- **Limits passed are never `clean`.** `AlertExceedsMax yes` makes clamd raise
+  `Heuristics.Limits.Exceeded.*` when a file passes `MaxFileSize`, `MaxScanSize`, `MaxFiles`,
+  `MaxRecursion` or `MaxScanTime`, and safety-api answers it as a typed 413 ("too large to scan in
+  full"), on this route and `/scan/large` alike: part of the input went unscanned.
+
+## Large files (`/scan/large`, N10)
+
+- A file sold as a product (the app's ruling A7: 2 GiB). The same verdicts and flags as
+  `/scan/file`, with its own limits: `MAX_LARGE_UPLOAD_BYTES` (2147483645) and an 870 s clamd
+  timeout under the gateway's 900 s.
+- **The real ceiling.** For `MaxFileSize 2048M` clamd logs "File size limit set to 2147483645
+  bytes": it cannot scan a file of 2 GiB or more in full, so the node's limit is exactly that.
+  Measured on the pinned 1.5.4 image (2026-12-01): 1 GiB of random bytes scans clean in 39 s, a file
+  of 2147483645 bytes in 82 s, and one of 2147483648 bytes gets the 413.
+- **One at a time.** A large file fills the spool, so a second `/scan/large` while one runs gets a
+  typed 503 (`retryable: true`) before its body is read. An exclusive `flock` on
+  `LARGE_SCAN_LOCK` holds the slot across both uvicorn workers. `/scan/file` is never held up.
+- **The spool.** clamd spools the stream and each archive member it unpacks on its tmpfs (5 GB here:
+  the stream plus the largest member, each removed once scanned). After a scan the spool is empty.
+  Where a production node puts a 2 GiB spool is TRUST N10's open decision; the compose file sizes
+  it for a development machine.
 
 ## Publication gate (`/screen/*`)
 
@@ -230,7 +258,9 @@ gateway can never run with an empty token.
 | `CLAMD_HOST` | `compose.yaml` | safety-api | clamd's host on the internal network (`clamav`). |
 | `CLAMD_PORT` | `compose.yaml` | safety-api | clamd's TCP port (`3310`). Not published. |
 | `FRESHCLAM_CHECKS` | `compose.yaml` | clamav | Signature checks per day: 12 (every 2 h). The image default is 1. |
-| `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body safety-api accepts: 64 MiB, above the largest bucket limit (50 MiB). Must not exceed clamd's `StreamMaxLength` (64M): clamd's own limit resets the socket, which can turn a 413 into a 503. A test enforces it. |
+| `MAX_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body `/scan/file` and the media routes accept: 64 MiB, above the app's 50 MiB library limit. Must not exceed clamd's `StreamMaxLength`: clamd's own limit resets the socket, which can turn a 413 into a 503. A test enforces it. |
+| `MAX_LARGE_UPLOAD_BYTES` | `compose.yaml` | safety-api | Largest body `/scan/large` accepts: 2147483645 bytes, ClamAV's own ceiling (see Large files). Must not exceed `StreamMaxLength` (2048M). A test enforces both. |
+| `LARGE_SCAN_LOCK` | optional, unset | safety-api | The file whose `flock` keeps `/scan/large` to one scan at a time: `/tmp/scan-large.lock`, on safety-api's own tmpfs. |
 | `PORT` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | Each one's listen port (`3000`). Not published. |
 | `LOG_LEVEL` | `compose.yaml` | presidio-analyzer, presidio-anonymizer | `WARNING`, so request text never reaches a log. |
 | `MODERATION_IMAGE_THRESHOLDS` | optional, unset | safety-api | The node's default thresholds, as JSON of NudeNet label or OCR entity type → 0–1, the same shape as the per-request field. Unset means the EPI §6.3 values: genitalia and anus exposed 0.45; breast and buttocks exposed 0.60; `EMAIL_ADDRESS`, `PHONE_NUMBER`, `URL`, `CREDIT_CARD`, `IBAN_CODE` 0.60. A label left out is ignored. An unknown label stops the service at startup. |
@@ -242,8 +272,9 @@ gateway can never run with an empty token.
 
 - No volume holds content. `clamav_db` holds signatures only; safety-api's root filesystem is
   read-only and its scratch space is a 256 MB tmpfs.
-- clamav's `/tmp` is a 512 MB tmpfs for clamd's INSTREAM spool and extracted archives, so scanned
-  bytes never reach disk.
+- clamav's `/tmp` is a 5 GB tmpfs for clamd's INSTREAM spool and extracted archives, so scanned
+  bytes never reach disk. Its pages count against clamav's `mem_limit` (7168m, with about 1.5 GB of
+  signatures), so it holds a 2 GiB stream and the largest member it unpacks.
 - `/remux/video`'s input and output live only on that tmpfs, in a temporary directory removed once
   the file has been sent. Its log line is the request id, outcome, latency and ffmpeg's version.
 - Logs carry the request id, verdict, latency and model version only. Caddy has no access log,

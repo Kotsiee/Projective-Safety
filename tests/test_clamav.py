@@ -1,6 +1,7 @@
-"""N2: /scan/file and /healthz over clamd. A fake clamd by default; CLAMD_TEST_ADDR=host:port uses a real one."""
+"""N2: /scan/file, /scan/large and /healthz over clamd. A fake clamd unless CLAMD_TEST_ADDR=host:port is set."""
 
 import asyncio
+import fcntl
 import hashlib
 import os
 import re
@@ -11,6 +12,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import yaml
 from app import clamd, main
 from fastapi.testclient import TestClient
 
@@ -18,6 +20,7 @@ from fastapi.testclient import TestClient
 EICAR = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR" + b"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
 PDF = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
 MACRO_DOC = b"\xd0\xcf\x11\xe0fake OLE2 with a VBA project"
+BOMB = b"PK\x03\x04fake archive past MaxScanSize"
 FAKE_LIMIT = 1024 * 1024
 REAL = os.environ.get("CLAMD_TEST_ADDR")
 fake_only = pytest.mark.skipif(bool(REAL), reason="needs the fake clamd")
@@ -45,6 +48,8 @@ class FakeClamd(socketserver.BaseRequestHandler):
             self.reply(b"stream: Eicar-Test-Signature FOUND")  # clamd 1.5.4's name for it
         elif data.startswith(MACRO_DOC):
             self.reply(b"stream: Heuristics.OLE2.ContainsMacros.VBA FOUND")
+        elif data.startswith(BOMB):
+            self.reply(b"stream: Heuristics.Limits.Exceeded.MaxScanSize FOUND")
         else:
             self.reply(b"stream: OK")
 
@@ -73,9 +78,16 @@ def clamd_addr(monkeypatch):
         server.server_close()
 
 
-def post(body: bytes, sha: str | None = None, headers: dict[str, str] | None = None):
+def post(body: bytes, sha: str | None = None, headers: dict[str, str] | None = None, path: str = "/scan/file"):
     sha = hashlib.sha256(body).hexdigest() if sha is None else sha
-    return client.post("/scan/file", content=body, headers={"X-Content-SHA256": sha, **(headers or {})})
+    return client.post(path, content=body, headers={"X-Content-SHA256": sha, **(headers or {})})
+
+
+def post_chunked(body: bytes, size: int = 7):
+    """/scan/large as the app sends it: a chunked body with no Content-Length."""
+    sha = hashlib.sha256(body).hexdigest()
+    chunks = (body[i : i + size] for i in range(0, len(body), size))
+    return client.post("/scan/large", content=chunks, headers={"X-Content-SHA256": sha})
 
 
 def test_eicar_is_infected():
@@ -132,12 +144,93 @@ def test_clamd_stream_limit_is_413():
     assert post(b"\0" * (FAKE_LIMIT + 1)).status_code == 413
 
 
-def test_node_limit_trips_before_clamds():
+@pytest.mark.parametrize("key", ["MAX_UPLOAD_BYTES", "MAX_LARGE_UPLOAD_BYTES"])
+def test_node_limit_trips_before_clamds(key):
     # A real clamd resets the socket at StreamMaxLength, which can turn its 413 into a 503.
     root = Path(__file__).resolve().parent.parent
-    node = int(re.search(r'MAX_UPLOAD_BYTES: "(\d+)"', (root / "compose.yaml").read_text()).group(1))
+    node = int(re.search(rf'\b{key}: "(\d+)"', (root / "compose.yaml").read_text()).group(1))
     clamd_mib = int(re.search(r"^StreamMaxLength (\d+)M$", (root / "clamav/clamd.conf").read_text(), re.M).group(1))
     assert node <= clamd_mib * 1024 * 1024
+    assert node == getattr(main, key)  # the code default matches what compose sets
+
+
+def test_large_limit_is_clamavs_own_ceiling():
+    # clamd logs "File size limit set to 2147483645 bytes" for MaxFileSize 2048M: a file past that is
+    # Heuristics.Limits.Exceeded, so the node refuses it as too large instead of streaming it in vain.
+    assert main.MAX_LARGE_UPLOAD_BYTES == 2147483645
+
+
+def test_scan_time_fits_inside_the_node_and_gateway_timeouts():
+    root = Path(__file__).resolve().parent.parent
+    conf = (root / "clamav/clamd.conf").read_text()
+    assert re.search(r"^AlertExceedsMax yes$", conf, re.M)  # a limit passed is never `clean`
+    max_scan_s = int(re.search(r"^MaxScanTime (\d+)$", conf, re.M).group(1)) / 1000
+    gateway = yaml.safe_load((root / "contract/openapi.yaml").read_text(encoding="utf-8"))["x-gateway"]
+    assert max_scan_s < clamd.LARGE_SCAN_TIMEOUT_S < gateway["/scan/large"]["timeout_seconds"]
+    assert clamd.SCAN_TIMEOUT_S < gateway["/scan/file"]["timeout_seconds"]
+
+
+def test_scan_large_takes_a_chunked_body():
+    body = post_chunked(PDF).json()
+    assert (body["verdict"], body["signature"], body["flags"]) == ("clean", None, [])
+    infected = post_chunked(EICAR).json()
+    assert infected["verdict"] == "infected"
+    assert "eicar" in infected["signature"].lower()
+
+
+def test_scan_large_has_its_own_limit(monkeypatch):
+    monkeypatch.setattr(main, "MAX_LARGE_UPLOAD_BYTES", len(PDF) - 1)
+    assert post_chunked(PDF).status_code == 413
+    assert post(PDF).status_code == 200  # /scan/file keeps MAX_UPLOAD_BYTES
+    monkeypatch.setattr(main, "MAX_UPLOAD_BYTES", len(PDF) - 1)
+    monkeypatch.setattr(main, "MAX_LARGE_UPLOAD_BYTES", len(PDF))
+    assert post_chunked(PDF).status_code == 200  # and /scan/large does not read it
+
+
+def test_scan_large_refuses_a_hash_mismatch():
+    assert post(PDF, sha=hashlib.sha256(EICAR).hexdigest(), path="/scan/large").status_code == 400
+
+
+@fake_only
+@pytest.mark.parametrize("path", ["/scan/file", "/scan/large"])
+def test_a_clamd_limit_passed_is_413_never_clean(path, caplog):
+    caplog.set_level("INFO", logger="safety-api")
+    response = post(BOMB, path=path)
+    assert response.status_code == 413
+    assert response.json() == {
+        "error": "payload_too_large",
+        "message": "The file is too large to scan in full.",
+        "retryable": False,
+    }
+    assert "verdict=too_large" in caplog.text
+    assert "limits" not in caplog.text.lower()  # the signature never reaches a log
+
+
+def test_scan_large_runs_one_at_a_time(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "LARGE_SCAN_LOCK", str(tmp_path / "scan-large.lock"))
+    held = os.open(main.LARGE_SCAN_LOCK, os.O_CREAT | os.O_RDWR)
+    fcntl.flock(held, fcntl.LOCK_EX)  # a large scan in flight, in another worker
+    try:
+        response = post_chunked(PDF)
+    finally:
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "engine_unavailable",
+        "message": "A large file is already being scanned. Try again shortly.",
+        "retryable": True,
+    }
+    assert post(PDF).status_code == 200  # /scan/file is not held up by it
+    assert post_chunked(PDF).status_code == 200  # and the next large scan runs once the first is done
+
+
+def test_scan_large_uses_its_own_timeout(monkeypatch):
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts, never answers
+        monkeypatch.setattr(clamd, "HOST", "127.0.0.1")
+        monkeypatch.setattr(clamd, "PORT", silent.getsockname()[1])
+        monkeypatch.setattr(clamd, "LARGE_SCAN_TIMEOUT_S", 0.5)
+        assert post_chunked(PDF).status_code == 503
 
 
 def test_clamd_down_is_a_typed_503(monkeypatch):

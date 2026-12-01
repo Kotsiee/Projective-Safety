@@ -3,12 +3,14 @@
 {
 	auto_https off
 	servers {
-		# write must outlast read_body plus the slowest routes' timeout (/screen/video, /remux/video),
-		# with room left for /remux/video to stream its file back.
+		# Caddy sets body and write timeouts per server, not per route, so they fit /scan/large: up to
+		# 2 GiB streamed in, then scanned, answered inside safety-api's 870 s bound. write must outlast
+		# read_body plus the slowest other route's timeout (/screen/video, /remux/video, 110 s). Only an
+		# authenticated caller reaches a body read: forward_auth answers before the body is read.
 		timeouts {
 			read_header 10s
-			read_body 60s
-			write 180s
+			read_body 900s
+			write 1020s
 			idle 2m
 		}
 	}
@@ -27,6 +29,24 @@
 	@unsized header !Content-Length
 	@oversized expression `int({http.request.header.Content-Length}) > {args[2]}`
 	error @unsized 411
+	error @oversized 413
+	request_body {
+		max_size {args[2]}
+	}
+	reverse_proxy {args[0]} {
+		transport http {
+			dial_timeout 2s
+			response_header_timeout {args[1]}
+		}
+	}
+}
+
+# A contract route that takes a streamed body: the same arguments as (proxy), but a chunked body
+# without a length is allowed, since the app streams a large object straight from storage. A declared
+# length is still checked first; max_size caps a chunked body, and the upstream enforces its own limit
+# while it reads (safety-api's MAX_LARGE_UPLOAD_BYTES), so an early answer cannot slip past it.
+(proxy_stream) {
+	@oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > {args[2]}`
 	error @oversized 413
 	request_body {
 		max_size {args[2]}
@@ -77,6 +97,9 @@
 		}
 		handle /scan/file {
 			import proxy safety-api:8080 60s 67108864
+		}
+		handle /scan/large {
+			import proxy_stream safety-api:8080 900s 2147483648
 		}
 		handle /screen/image {
 			import proxy safety-api:8080 15s 8388608

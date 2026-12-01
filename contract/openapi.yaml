@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: projective-safety
-  version: 0.2.0
+  version: 0.3.0
   description: |
     The private content-safety node for Projective (EPI §6). Every route sits behind the Caddy
     gateway on the private link. Nothing the node receives is kept after it answers, and no
@@ -28,8 +28,10 @@ security:
 
 # Enforced by gateway/Caddyfile, before any engine sees the request. Over the body limit: 413.
 # No response headers within the timeout, or the engine can't be dialled within 2 s: 503.
+# Every route needs a Content-Length (411 without one) except /scan/large, which takes a chunked body.
 x-gateway:
   /scan/file: { body_limit_bytes: 67108864, timeout_seconds: 60 }
+  /scan/large: { body_limit_bytes: 2147483648, timeout_seconds: 900 }
   /screen/image: { body_limit_bytes: 8388608, timeout_seconds: 15 }
   /screen/video: { body_limit_bytes: 67108864, timeout_seconds: 110 }
   /remux/video: { body_limit_bytes: 67108864, timeout_seconds: 110 }
@@ -113,6 +115,60 @@ paths:
                   db_version: "27806"
                   db_time: "2026-10-29T03:12:00Z"
                 ms: 38
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /scan/large:
+    post:
+      operationId: scanLarge
+      summary: ClamAV scan of one large file, a file sold as a product (MARKETPLACE SC9 phase 2)
+      description: |
+        The same scan, verdicts and flags as `/scan/file`, for a file sold as a product (ruling A7) of
+        up to 2147483645 bytes, 3 short of 2 GiB: ClamAV clamps its file limit there, so nothing larger
+        can be scanned in full. The gateway caps the body at 2 GiB; the node refuses past its own limit. The body may be chunked, since the app streams it straight
+        from storage; a declared `Content-Length` over the limit is refused before it is read. The
+        node answers within 870 s, so allow for that. One large scan runs at a time: while one is in
+        flight, another answers a retryable `503` at once, and the caller tries again later.
+
+        Any ClamAV limit passed (`MaxFileSize`, `MaxScanSize`, `MaxFiles`, `MaxRecursion`,
+        `MaxScanTime`) maps to `413`, here and on `/scan/file`: part of the input went unscanned, so
+        it is never `clean`. The app refuses such a file as too large to check.
+      parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          description: The caller's id for this request, logged with the verdict. Otherwise the node makes one.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9-]{1,64}$"
+        - name: X-Content-SHA256
+          in: header
+          required: true
+          description: Hex SHA-256 of the body; the node refuses a mismatch with `400`.
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{64}$"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+              maxLength: 2147483645
+      responses:
+        "200":
+          description: Scanned.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileScanVerdict"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -432,7 +488,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     PayloadTooLarge:
-      description: The body exceeds the route's limit (or clamd's `StreamMaxLength`), or an image or video frame exceeds the pixel limit.
+      description: The body exceeds the route's limit (or clamd's `StreamMaxLength`), clamd passed one of its scan limits, or an image or video frame exceeds the pixel limit.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }

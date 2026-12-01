@@ -1,5 +1,6 @@
 """Live gateway tests: bring the compose stack up, then probe it over HTTP and from Docker networks."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -20,6 +21,8 @@ TOKEN = secrets.token_hex(32)
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 LIMITS = yaml.safe_load((ROOT / "contract" / "openapi.yaml").read_text(encoding="utf-8"))["x-gateway"]
 PROTECTED = list(LIMITS)
+STREAMED = ["/scan/large"]  # takes a chunked body, and its 2 GiB limit is too large to send in a test
+SIZED = [path for path in PROTECTED if path not in STREAMED]
 
 
 def typed(code: str, message: str, retryable: bool = False) -> dict:
@@ -90,24 +93,33 @@ def test_the_auth_check_itself_is_not_routable(client):
     assert response.json() == typed("invalid_request", "Unknown route.")
 
 
-@pytest.mark.parametrize("path", PROTECTED)
+@pytest.mark.parametrize("path", SIZED)
 def test_oversized_body_gets_413(client, path):
     response = client.post(path, headers=AUTH, content=b"\0" * (LIMITS[path]["body_limit_bytes"] + 1))
     assert response.status_code == 413
     assert response.json() == typed("payload_too_large", "The body exceeds the route limit.")
 
 
-@pytest.mark.parametrize("path", PROTECTED)
+@pytest.mark.parametrize("path", SIZED)
 def test_body_at_the_limit_passes_the_gateway(client, path):
     response = client.post(path, headers=AUTH, content=b"\0" * LIMITS[path]["body_limit_bytes"])
     assert response.status_code != 413
 
 
-@pytest.mark.parametrize("path", PROTECTED)
+@pytest.mark.parametrize("path", SIZED)
 def test_a_body_without_content_length_gets_411(client, path):
     response = client.post(path, headers=AUTH, content=iter([b"{}"]))  # an iterator is sent chunked
     assert response.status_code == 411
     assert response.json() == typed("invalid_request", "Content-Length is required.")
+
+
+def test_scan_large_takes_a_chunked_body(client):
+    body = b"%PDF-1.4\n%%EOF\n" * 4096
+    headers = {**AUTH, "X-Content-SHA256": hashlib.sha256(body).hexdigest()}
+    chunks = iter([body[i : i + 8192] for i in range(0, len(body), 8192)])  # sent chunked, no length
+    response = client.post("/scan/large", headers=headers, content=chunks)
+    assert response.status_code == 200
+    assert response.json()["verdict"] == "clean"
 
 
 def test_auth_runs_before_the_body_limit(client):

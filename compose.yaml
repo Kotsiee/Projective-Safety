@@ -43,14 +43,17 @@ services:
     <<: *defaults
     build: ./safety-api
     read_only: true
-    tmpfs: ["/tmp:size=256m"]
+    tmpfs: ["/tmp:size=256m"] # bodies stream through to clamd; nothing is spooled here
     environment:
       # The gateway's forward_auth asks safety-api, which compares in constant time.
       # :? refuses to start with an empty token, which would accept "Bearer " as valid.
       SAFETY_NODE_TOKEN: ${SAFETY_NODE_TOKEN:?set SAFETY_NODE_TOKEN in .env.safety}
       CLAMD_HOST: clamav
       CLAMD_PORT: "3310"
-      MAX_UPLOAD_BYTES: "67108864" # 64 MiB: above the largest bucket limit (50 MiB)
+      MAX_UPLOAD_BYTES: "67108864" # 64 MiB: /scan/file and the media routes, above the 50 MiB library limit
+      # /scan/large, a file sold as a product (ruling A7): ClamAV clamps MaxFileSize to 2147483645 bytes,
+      # 3 short of 2 GiB, so that is the largest file it can scan in full.
+      MAX_LARGE_UPLOAD_BYTES: "2147483645"
     mem_limit: 2048m
     networks: [safety_internal]
     depends_on: [clamav]
@@ -60,11 +63,14 @@ services:
     image: clamav/clamav:1.5.4@sha256:bda39705e291105049c3936e2803ac90b955172af8030f94f05dce1252df6c6d
     environment:
       FRESHCLAM_CHECKS: "12" # every 2 h; the image default (1/day) would trip the 24 h db_time alert
-    tmpfs: ["/tmp:size=512m"] # clamd spools INSTREAM bytes and extracted archives here: never on disk
+    # clamd spools INSTREAM bytes and extracted archives here, never on disk: a 2 GiB stream plus the
+    # largest member it unpacks (each is removed once scanned). tmpfs pages count against mem_limit,
+    # on top of about 1.5 GB of signatures.
+    tmpfs: ["/tmp:size=5g"]
     volumes:
       - ./clamav/clamd.conf:/etc/clamav/clamd.conf:ro
       - clamav_db:/var/lib/clamav # signatures only; never scanned content
-    mem_limit: 3072m
+    mem_limit: 7168m
     networks: [safety_internal, updates] # `updates` exists only so freshclam can reach the mirror
 
 networks:
