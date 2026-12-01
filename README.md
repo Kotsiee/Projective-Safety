@@ -94,8 +94,9 @@ Presidio routes (N4) and `/scan/large` (N10, with the app's MARKETPLACE SC9 phas
   `LARGE_SCAN_LOCK` holds the slot across both uvicorn workers. `/scan/file` is never held up.
 - **The spool.** clamd spools the stream and each archive member it unpacks on its tmpfs (5 GB here:
   the stream plus the largest member, each removed once scanned). After a scan the spool is empty.
-  Where a production node puts a 2 GiB spool is TRUST N10's open decision; the compose file sizes
-  it for a development machine.
+  The compose file sizes that for a development machine. **On the production VM** (TRUST N10, ruled
+  2026-12-01, Projective Decision #660) the spool is an encrypted scratch volume instead: see Data
+  handling.
 
 ## Publication gate (`/screen/*`)
 
@@ -270,11 +271,19 @@ gateway can never run with an empty token.
 
 ## Data handling
 
-- No volume holds content. `clamav_db` holds signatures only; safety-api's root filesystem is
-  read-only and its scratch space is a 256 MB tmpfs.
-- clamav's `/tmp` is a 5 GB tmpfs for clamd's INSTREAM spool and extracted archives, so scanned
-  bytes never reach disk. Its pages count against clamav's `mem_limit` (7168m, with about 1.5 GB of
-  signatures), so it holds a 2 GiB stream and the largest member it unpacks.
+- No volume holds content, with one exception on the production VM (below). `clamav_db` holds
+  signatures only; safety-api's root filesystem is read-only and its scratch space is a 256 MB tmpfs.
+- In development, clamav's `/tmp` is a 5 GB tmpfs for clamd's INSTREAM spool and extracted
+  archives, so scanned bytes never reach disk. Its pages count against clamav's `mem_limit` (7168m,
+  with about 1.5 GB of signatures), so it holds a 2 GiB stream and the largest member it unpacks.
+- **On the production VM** (TRUST N10, ruled 2026-12-01, Projective Decision #660), an 8 GB VM cannot
+  spool 2 GiB in RAM, so clamd's `TemporaryDirectory` is an **encrypted scratch volume**: its key is
+  drawn at boot from the kernel's random source and held only in memory (never written to a disk,
+  an env file or a secret store), clamd removes each stream and member once scanned, and the volume
+  is wiped after each scan, so a restart or a lost disk leaves nothing readable. One large scan at
+  a time (`/scan/large`'s lock) bounds it to one 2 GiB stream plus the largest member it unpacks.
+  This is the one place a scanned file touches a disk. **Not built yet:** N5's deploy script
+  creates it and returns clamav to 3072m with a small tmpfs, inside the VM's 8 GiB of caps (#580).
 - `/remux/video`'s input and output live only on that tmpfs, in a temporary directory removed once
   the file has been sent. Its log line is the request id, outcome, latency and ffmpeg's version.
 - Logs carry the request id, verdict, latency and model version only. Caddy has no access log,
