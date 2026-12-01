@@ -63,13 +63,14 @@ services:
     image: clamav/clamav:1.5.4@sha256:bda39705e291105049c3936e2803ac90b955172af8030f94f05dce1252df6c6d
     environment:
       FRESHCLAM_CHECKS: "12" # every 2 h; the image default (1/day) would trip the 24 h db_time alert
-    # clamd spools INSTREAM bytes and extracted archives here, never on disk: a 2 GiB stream plus the
-    # largest member it unpacks (each is removed once scanned). tmpfs pages count against mem_limit,
-    # on top of about 1.5 GB of signatures.
-    tmpfs: ["/tmp:size=5g"]
+    tmpfs: ["/tmp:size=64m"] # clamd's socket; nothing scanned lands here (TemporaryDirectory is /spool)
     volumes:
       - ./clamav/clamd.conf:/etc/clamav/clamd.conf:ro
       - clamav_db:/var/lib/clamav # signatures only; never scanned content
+      - clamd_spool:/spool # clamd's spool: see `clamd_spool` below
+    # Development: the spool is RAM, and its pages count against this cap on top of about 1.5 GB of
+    # signatures, so it holds a 2 GiB stream and the largest member it unpacks. compose.vm.yaml
+    # returns it to 3072m on the 8 GB VM, where the spool is on disk, encrypted.
     mem_limit: 7168m
     networks: [safety_internal, updates] # `updates` exists only so freshclam can reach the mirror
 
@@ -81,3 +82,8 @@ networks:
 
 volumes:
   clamav_db: {}
+  # clamd's TemporaryDirectory. Here a 5 GB tmpfs owned by clamd (uid 100, gid 101): a 2 GiB stream
+  # plus the largest member it unpacks, never on disk. On the production VM, compose.vm.yaml binds the
+  # encrypted scratch volume deploy/encrypted-spool.sh mounts instead (TRUST N10, Projective #660).
+  clamd_spool:
+    driver_opts: { type: tmpfs, device: tmpfs, o: "size=5g,uid=100,gid=101,mode=0700" }

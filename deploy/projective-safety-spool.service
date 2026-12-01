@@ -1,0 +1,19 @@
+# clamd's encrypted scratch volume on the production VM (TRUST N10, Projective Decision #660).
+# Install: copy to /etc/systemd/system/, then `systemctl enable --now projective-safety-spool`.
+# It runs before Docker, so clamav's bind of /srv/projective-spool is the mounted volume. If it fails,
+# Docker still starts and the bare mount point stays immutable: clamd cannot spool, so scans fail
+# closed (503) until the volume is up. A stop (shutdown) unmounts it and deletes its backing file.
+[Unit]
+Description=Projective safety node: clamd's encrypted scratch volume
+After=local-fs.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The checkout the deploy installs (TRUST N5); adjust if it lives elsewhere.
+ExecStart=/opt/projective-safety/deploy/encrypted-spool.sh start
+ExecStop=/opt/projective-safety/deploy/encrypted-spool.sh stop
+
+[Install]
+WantedBy=docker.service multi-user.target

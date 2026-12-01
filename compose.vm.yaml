@@ -1,0 +1,20 @@
+# The production VM (4 vCPU / 8 GB, ruling T5): what differs from compose.yaml, which is sized for a
+# development machine. TRUST N10, Projective Decision #660. Apply both:
+#   docker compose -f compose.yaml -f compose.vm.yaml --env-file .env.safety up -d
+# once deploy/encrypted-spool.sh has mounted the encrypted scratch volume
+# (projective-safety-spool.service does it at boot, before Docker; `encrypted-spool.sh check` says so).
+name: projective-safety
+
+services:
+  clamav:
+    # The spool is on disk here, so clamav needs only its signatures and scanning: the node's caps
+    # add up to the VM's 8 GiB (2560 + 512 + 2048 + 3072 MiB, Decision #580; tests/test_deploy.py).
+    mem_limit: 3072m
+
+volumes:
+  # clamd's spool is the encrypted scratch volume: a key made at boot and never written down, wiped
+  # as clamd removes each file (`discard`), one large scan at a time. If it is not mounted, the bare
+  # mount point is immutable, so clamd cannot spool and every scan fails closed (a 503), never in
+  # the clear on the root disk.
+  clamd_spool:
+    driver_opts: { type: none, device: /srv/projective-spool, o: bind }
