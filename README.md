@@ -62,8 +62,8 @@ Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the 
 - clamd down, slower than 50 s or answering an error gets a typed 503 (`retryable: true`), and the
   app fails closed. 50 s sits under the gateway's 60 s timeout.
 - **Signature age.** Cisco publishes `daily` about once a day, so a fully updated node can show
-  `db_age_s` just over 24 h. EPI §6.4's 24 h staleness alert would fire on a healthy node; the
-  app's threshold (prompt A3) belongs nearer 48 h.
+  `db_age_s` just over 24 h. EPI §6.4's 24 h staleness alert would fire on a healthy node, so the
+  app alerts at 48 h (Decision #345; TRUST SN1 builds the alert).
 
 ## Publication gate (`/screen/*`)
 
