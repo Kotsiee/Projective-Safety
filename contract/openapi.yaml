@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: projective-safety
-  version: 0.1.0
+  version: 0.2.0
   description: |
     The private content-safety node for Projective (EPI §6). Every route sits behind the Caddy
     gateway on the private link. Nothing the node receives is kept after it answers, and no
@@ -10,6 +10,8 @@ info:
     Verdict responses share one envelope: `verdict`, `scores`, `model`, `version`, `ms`.
     `scores` carries the route's evidence (what the app stores as `scores jsonb`), `version`
     carries every component version (what the app stores as `model_versions jsonb`).
+    `/remux/video` is the one route that answers a file instead: the remuxed bytes, with their
+    hash, ffmpeg's version and the time taken in headers.
 
     A verdict is only ever answered with 200. Every failure is a typed `Error` with a non-2xx
     status; `503` is retryable and the app fails closed on it for malware and publication.
@@ -30,6 +32,7 @@ x-gateway:
   /scan/file: { body_limit_bytes: 67108864, timeout_seconds: 60 }
   /screen/image: { body_limit_bytes: 8388608, timeout_seconds: 15 }
   /screen/video: { body_limit_bytes: 67108864, timeout_seconds: 110 }
+  /remux/video: { body_limit_bytes: 67108864, timeout_seconds: 110 }
   /presidio/analyzer/analyze: { body_limit_bytes: 262144, timeout_seconds: 10 }
   /presidio/anonymizer/anonymize: { body_limit_bytes: 262144, timeout_seconds: 10 }
 
@@ -210,6 +213,13 @@ paths:
                   $ref: "#/components/schemas/ImageThresholds"
                 ad_hoc_recognizers:
                   $ref: "#/components/schemas/ScreenRecognizers"
+                return_frames:
+                  type: string
+                  enum: [webp]
+                  description: |
+                    Optional. `webp` adds `frames` to the answer: the frames the node sampled and
+                    screened, in order, so the app can send exactly the screened set to its hosted
+                    classifier (Projective T&S SN4). Any other value gets `400`.
       responses:
         "200":
           description: Screened.
@@ -225,6 +235,105 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "415":
           $ref: "#/components/responses/UnsupportedMediaType"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+
+  /remux/video:
+    post:
+      operationId: remuxVideo
+      summary: A video's metadata stripped without re-encoding it (CAS F13, ruling T3 (a))
+      description: |
+        ffmpeg copies the first video stream (never cover art) and the first audio stream, if any,
+        into a fresh container of the input's own family, with `-c copy`: the packets are the
+        uploaded ones. Every format, stream and chapter tag goes, and so does every other stream (a
+        second video, subtitles, data such as timecode, attachments), since each could carry text
+        the OCR never saw. MP4 and MOV get `+faststart`, so the moov atom comes before mdat.
+
+        Only MP4/MOV and Matroska/WebM are read, through the mov and matroska demuxers and from a
+        local file only. A GIF gets `415`, since it publishes as a still. MP4 stays MP4 and MOV
+        stays MOV (by its `qt` brand). Matroska becomes WebM when its video is VP8, VP9 or AV1 and
+        its audio, if any, Opus or Vorbis; otherwise it stays Matroska.
+
+        Before answering, the node probes its own output again: the input's container family, one
+        video stream, at most one audio stream, and no tag beyond what the muxer writes itself
+        (brands; `VideoHandler` or `SoundHandler`; language `und`; the sample-entry vendor;
+        Matroska's `Lavf` muxing app and each stream's `DURATION`). Anything else gets `415`, so an
+        unchecked body is never answered.
+
+        This answers the file, not the verdict envelope. The app screens the remuxed file on
+        `/screen/video` before it publishes it (Projective T&S SN5). Input and output exist only on
+        tmpfs, and the node removes them once the answer has been sent.
+      parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          description: The caller's id for this request, logged with the outcome and echoed back. Otherwise the node makes one.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9-]{1,64}$"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [video, purpose]
+              properties:
+                video:
+                  type: string
+                  contentMediaType: video/*
+                  description: MP4/MOV or Matroska/WebM, at most 64 MiB.
+                purpose:
+                  $ref: "#/components/schemas/Purpose"
+      responses:
+        "200":
+          description: The remuxed file, with the Content-Type of the container it was written in.
+          headers:
+            X-Content-SHA256:
+              required: true
+              description: Lowercase hex SHA-256 of the body.
+              schema:
+                type: string
+                pattern: "^[a-f0-9]{64}$"
+            X-Request-Id:
+              required: true
+              description: The request's id, as sent or as the node made it.
+              schema:
+                type: string
+                pattern: "^[A-Za-z0-9-]{1,64}$"
+            X-Remux-Version:
+              required: true
+              description: ffmpeg's version, for auditing a disputed copy.
+              schema:
+                type: string
+            X-Remux-Ms:
+              required: true
+              description: Time spent remuxing and checking, in milliseconds.
+              schema:
+                type: integer
+                minimum: 0
+          content:
+            video/mp4:
+              schema: { type: string, contentMediaType: video/mp4 }
+            video/quicktime:
+              schema: { type: string, contentMediaType: video/quicktime }
+            video/webm:
+              schema: { type: string, contentMediaType: video/webm }
+            video/x-matroska:
+              schema: { type: string, contentMediaType: video/x-matroska }
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          description: |
+            Not MP4/MOV or Matroska/WebM (a GIF included), no video stream, streams the family's
+            muxer can't hold, or an output that failed the node's own check.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "503":
           $ref: "#/components/responses/Unavailable"
 
@@ -548,6 +657,19 @@ components:
               description: |
                 Tesseract text per frame, returned for the app's Tier 1/2 text checks. Never logged.
               items: { type: string }
+            frames:
+              type: array
+              maxItems: 30
+              description: |
+                Only when the request sent `return_frames: webp` (`/screen/video`). The frames the
+                node sampled and screened, in the order `frame` indexes them, each a base64 WebP with
+                its longest edge at most 1280 px; at most `MAX_FRAMES` (30). It exists so the app
+                sends exactly the screened frame set to its hosted classifier (Projective T&S SN4).
+                Answered once and never kept on the node.
+              items:
+                type: string
+                contentEncoding: base64
+                contentMediaType: image/webp
 
     AnalyzeRequest:
       type: object

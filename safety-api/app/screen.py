@@ -1,5 +1,6 @@
 """NudeNet + OCR publication gate (EPI §6.3). Frames live in memory or on tmpfs only, and never outlive the call."""
 
+import base64
 import json
 import os
 import shutil
@@ -316,12 +317,37 @@ def screen(
     }
 
 
+RETURN_FRAMES = "webp"  # the one `return_frames` value: the sampled frames, as WebP
+FRAME_QUALITY = 80
+
+
+def encode_frames(frames: list[Image.Image]) -> list[str]:
+    """The frames the node screened, each a base64 WebP, for the app's hosted check (T&S SN4).
+
+    Answered once and never kept: the app sends exactly this set to its hosted classifier and drops it.
+    """
+    out = []
+    for frame in frames:
+        webp = BytesIO()
+        frame.save(webp, "WEBP", quality=FRAME_QUALITY, method=4)
+        out.append(base64.b64encode(webp.getvalue()).decode("ascii"))
+    return out
+
+
+_NO_VERSION = Refused(503, "engine_unavailable", "An engine version is unreadable.", True)
+
+
+@cache
+def ffmpeg_version() -> str:
+    """ffmpeg's version (ffprobe ships in the same package): in a verdict's `version` and the remux's header."""
+    return _run(["ffmpeg", "-version"], 5, _NO_VERSION).split()[2].decode()
+
+
 @cache
 def versions() -> dict[str, str]:
     """Every component that produced a verdict, for auditing a disputed refusal."""
-    failure = Refused(503, "engine_unavailable", "An engine version is unreadable.", True)
     return {
         "nudenet": f"{package_version('nudenet')}/320n",
-        "tesseract": _run(["tesseract", "--version"], 5, failure).split()[1].decode(),
-        "ffmpeg": _run(["ffmpeg", "-version"], 5, failure).split()[2].decode(),
+        "tesseract": _run(["tesseract", "--version"], 5, _NO_VERSION).split()[1].decode(),
+        "ffmpeg": ffmpeg_version(),
     }

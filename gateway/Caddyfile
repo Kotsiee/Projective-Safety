@@ -3,7 +3,8 @@
 {
 	auto_https off
 	servers {
-		# write must outlast read_body plus the slowest route's timeout (/screen/video).
+		# write must outlast read_body plus the slowest routes' timeout (/screen/video, /remux/video),
+		# with room left for /remux/video to stream its file back.
 		timeouts {
 			read_header 10s
 			read_body 60s
@@ -81,6 +82,9 @@
 			import proxy safety-api:8080 15s 8388608
 		}
 		handle /screen/video {
+			import proxy safety-api:8080 110s 67108864
+		}
+		handle /remux/video {
 			import proxy safety-api:8080 110s 67108864
 		}
 		handle {

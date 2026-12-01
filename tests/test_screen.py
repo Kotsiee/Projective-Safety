@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import math
@@ -245,6 +246,29 @@ def test_gif_verdict_is_the_worst_frame_and_the_last_frame_is_always_sampled(eng
 
     engines["labels"] = lambda bgr: []
     assert post("/screen/video", "video", "anim.gif").json()["verdict"] == "clean"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg (runs in the safety-api image)")
+def test_return_frames_answers_the_screened_frames_as_webp_in_order(engines):
+    gif = {"video": ("upload", (FIXTURES / "anim.gif").read_bytes())}
+    body = client.post("/screen/video", files=gif, data={"purpose": "showcase", "return_frames": "webp"}).json()
+    assert len(body["frames"]) == body["scores"]["frames"] == 2
+    colours = []
+    for frame in body["frames"]:
+        image = Image.open(io.BytesIO(base64.b64decode(frame, validate=True)))
+        assert image.format == "WEBP" and max(image.size) <= screen.LONGEST_EDGE
+        red, _, blue = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+        colours.append("red" if red > blue else "blue")
+    assert colours == ["red", "blue"]  # the sampled frames, in the order `frame` indexes them
+
+    assert "frames" not in post("/screen/video", "video", "anim.gif").json()  # only when asked for
+
+
+def test_return_frames_takes_webp_only(engines):
+    gif = {"video": ("upload", (FIXTURES / "anim.gif").read_bytes())}
+    response = client.post("/screen/video", files=gif, data={"purpose": "showcase", "return_frames": "png"})
+    assert response.status_code == 400 and error_of(response) == "invalid_request"
+    assert engines["detector"].calls == 0
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg (runs in the safety-api image)")

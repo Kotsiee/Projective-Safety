@@ -1,7 +1,8 @@
 # projective-safety
 
 The private content-safety node for Projective: ClamAV upload scanning, the NudeNet + OCR
-publication gate, and Presidio Tier 3 leakage scoring, behind one authenticated Caddy gateway.
+publication gate, the video metadata remux, and Presidio Tier 3 leakage scoring, behind one
+authenticated Caddy gateway.
 
 The binding design lives in the Projective repo:
 `documentation/api/EXTERNAL_PROVIDERS_AND_INFRASTRUCTURE_SPECIFICATION.md` §6 (EPI) and
@@ -27,13 +28,15 @@ The binding design lives in the Projective repo:
 | `GET /healthz` | safety-api + clamd: `{"ok": true}` when clamd answers, else 503 `{"ok": false}`. A valid bearer adds `details.clamd` (versions, `db_age_s`) | none |
 | `POST /scan/file` | ClamAV via `zINSTREAM` | bearer |
 | `POST /screen/image` | NudeNet + Tesseract OCR | bearer |
-| `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR | bearer |
+| `POST /screen/video` | ffmpeg-sampled frames → NudeNet + OCR. `return_frames=webp` also answers the screened frames | bearer |
+| `POST /remux/video` | ffmpeg `-c copy` into a fresh container: one video and one audio stream, no metadata. Answers the file | bearer |
 | `POST /presidio/analyzer/analyze` | presidio-analyzer `/analyze`, proxied unchanged | bearer |
 | `POST /presidio/anonymizer/anonymize` | presidio-anonymizer `/anonymize`, proxied unchanged | bearer |
 
 Verdict responses carry `{verdict, scores, model, version, ms}`. Errors are a typed
 `{error, message, retryable}` with a non-2xx status, never 200. The Presidio route returns
-Presidio's own shape (offsets and scores, never matched text).
+Presidio's own shape (offsets and scores, never matched text). `/remux/video` answers the remuxed
+file itself.
 
 ## Gateway
 
@@ -48,7 +51,8 @@ Presidio's own shape (offsets and scores, never matched text).
 - **Server timeouts:** 10 s to read headers, 60 s to read a body, 180 s for the whole exchange.
 - Caddy strips its `Server` header, so `/healthz` reveals nothing beyond `{"ok": true}`.
 
-Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the Presidio routes (N4).
+Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` and `/remux/video` (N3) and the
+Presidio routes (N4).
 
 ## Malware scan (`/scan/file`)
 
@@ -96,7 +100,64 @@ Every route answers: `/healthz` and `/scan/file` (N2), `/screen/*` (N3) and the 
   corpus's `pj_phone_digits` recogniser (its call-led pattern scores 0.75) with a
   `PJ_PHONE_DIGITS` threshold to catch "CALL 07700 900123" on the node. The app's Tier 1/2 over
   `ocr_text` catches it either way.
+- **Returned frames** (T&S SN4): `/screen/video` with the optional form field `return_frames=webp`
+  adds `frames` to the verdict: the frames the node sampled and screened, in the order `frame`
+  indexes them, each a base64 WebP (longest edge at most 1280 px, at most `MAX_FRAMES`). The app
+  sends exactly that set to its hosted classifier. Any other value gets 400. The node answers
+  them once and keeps none.
 - Files exist only on tmpfs, inside a temporary directory that is gone before the answer.
+
+## Video remux (`/remux/video`)
+
+A public video is served as a screened, metadata-stripped copy (CAS F13, ruling T3 (a)). The app
+remuxes it here, then screens the remuxed file on `/screen/video` before publishing it (T&S SN5).
+
+- Send multipart `purpose` plus `video` (MP4/MOV or Matroska/WebM). The gateway caps it at
+  64 MiB / 110 s, as for `/screen/video`. The answer is the file, with its `Content-Type` and the
+  headers `X-Content-SHA256`, `X-Request-Id`, `X-Remux-Version` (ffmpeg's) and `X-Remux-Ms`.
+- **Kept:** the first video stream that isn't cover art and the first audio stream, packet for
+  packet (`-c copy`, no re-encode). Matroska may shift every stream's timestamps by the same few
+  milliseconds so none starts below zero, which keeps A/V sync.
+- **Removed:** every format, stream and chapter tag (GPS location, creation time, make and model,
+  the device's handler name such as "Core Media Video", the encoder), chapters, and every other
+  stream: a second video, subtitles, data (timecode) and attachments, each of which could carry
+  text the OCR never saw. MP4 and MOV get `+faststart`, so the moov atom comes before mdat.
+- **The ffmpeg call:** `-map 0:V:0 -map 0:a:0? -map_metadata -1 -map_chapters -1 -fflags +bitexact
+  -c copy`, plus `-movflags +faststart` for MP4/MOV. No stream-level flag is needed:
+  `-map_metadata -1` already stops ffmpeg copying stream tags, and adding `-map_metadata:s:v -1`,
+  `-map_metadata:s:a -1`, `-flags:v +bitexact` and `-flags:a +bitexact` writes a byte-identical
+  file. `-fflags +bitexact` drops the muxer's own `encoder` tag (`Lavf` plus its version).
+- **Container:** the input's own family. MP4 stays MP4 and MOV (the `qt` brand) stays MOV.
+  Matroska becomes WebM when its video is VP8, VP9 or AV1 and its audio, if any, Opus or Vorbis;
+  otherwise it stays Matroska. ffmpeg reads the local file through the mov and matroska demuxers
+  only, so a GIF (which publishes as a still), a playlist or a text file gets 415. So does a file
+  with no video stream, or one whose streams its family's muxer can't hold.
+- **Re-sniff.** ffprobe reads the output before it is answered: the input's family, one video
+  stream, at most one audio stream, no chapters, and only these tags, each with the value shown.
+  Anything else gets 415, so an unchecked body is never answered.
+
+  | Level | Tag | Allowed value | Written by |
+  | :-- | :-- | :-- | :-- |
+  | format | `major_brand`, `minor_version`, `compatible_brands` | brand codes, a number | the MP4/MOV muxer |
+  | format | `encoder` | `Lavf` exactly | Matroska's mandatory muxing app (bitexact drops the version) |
+  | stream | `handler_name` | `VideoHandler` or `SoundHandler` | the MP4/MOV muxer's defaults |
+  | stream | `language` | `und` | MP4's media header |
+  | stream | `vendor_id` | `[0][0][0][0]` or `FFMP` | the MOV sample entry |
+  | stream | `DURATION` | `H:MM:SS.nnnnnnnnn` | the Matroska muxer |
+
+- **Not stripped:** bytes inside the packets themselves, such as an H.264 SEI message or the AAC
+  encoder's name in its first frame. `-c copy` keeps packets unchanged by design; the published
+  frames are still screened on `/screen/video`.
+- **Budget:** 100 s for the whole remux, inside the gateway's 110 s; ffprobe gets 15 s per probe.
+  ffmpeg missing, past its budget, or tmpfs full gets a typed 503 (`retryable: true`). Measured on
+  the built image with compose's limits (read-only root, 256 MB tmpfs, 2 GB, 2 CPUs): a 60.4 MiB
+  1080p H.264 + AAC phone-style MP4 remuxes in 0.43–0.53 s (`X-Remux-Ms`), 0.8–0.9 s door to door,
+  far inside half the 110 s timeout, so the timeout stays.
+- **Data handling.** The upload is copied into a temporary directory on tmpfs, the input is deleted
+  as soon as the output is written, and the directory is removed once the answer has been sent or
+  the send fails. A remux briefly holds about three times the upload on safety-api's 256 MB tmpfs
+  (the multipart spool, the copy and the output), so two 60 MiB remuxes at once run it out of
+  space, and both get the retryable 503, never a 415.
 
 ## Tier 3 (Presidio)
 
@@ -183,6 +244,8 @@ gateway can never run with an empty token.
   read-only and its scratch space is a 256 MB tmpfs.
 - clamav's `/tmp` is a 512 MB tmpfs for clamd's INSTREAM spool and extracted archives, so scanned
   bytes never reach disk.
+- `/remux/video`'s input and output live only on that tmpfs, in a temporary directory removed once
+  the file has been sent. Its log line is the request id, outcome, latency and ffmpeg's version.
 - Logs carry the request id, verdict, latency and model version only. Caddy has no access log,
   uvicorn runs with `--no-access-log`, Presidio logs at `WARNING`, and clamd has no log file: its stdout carries startup lines, size warnings and
   `instream(<internal ip>): <signature> FOUND`, never content.
@@ -220,10 +283,11 @@ docker build -t projective-safety/safety-api:test safety-api
 ```
 
 ```bash
-docker run --rm --user root -e SAFETY_NODE_TOKEN=test-token -v "$PWD:/src" -w /src --entrypoint sh projective-safety/safety-api:test -c "pip install -q -r requirements-dev.txt && python -m pytest -p no:cacheprovider tests/test_screen.py"
+docker run --rm --user root -e SAFETY_NODE_TOKEN=test-token -v "$PWD:/src" -w /src --entrypoint sh projective-safety/safety-api:test -c "pip install -q -r requirements-dev.txt && python -m pytest -p no:cacheprovider tests/test_screen.py tests/test_remux.py"
 ```
 
-Rebuild the fixtures with `python tests/fixtures/make_fixtures.py`.
+Rebuild the fixtures with `python tests/fixtures/make_fixtures.py`. `phone.mp4` needs ffmpeg with
+libx264, so rebuild it inside the image; elsewhere the script leaves it as it is.
 
 Everything, including the live gateway tests. These bring up the whole stack as compose project
 `projective-safety-it` on `127.0.0.1:8443`, so stop anything else on that port first. The first

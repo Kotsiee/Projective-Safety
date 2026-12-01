@@ -11,6 +11,7 @@ ROUTES = {
     "/scan/file": "post",
     "/screen/image": "post",
     "/screen/video": "post",
+    "/remux/video": "post",
     "/presidio/analyzer/analyze": "post",
     "/presidio/anonymizer/anonymize": "post",
 }

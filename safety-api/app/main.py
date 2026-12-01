@@ -1,20 +1,23 @@
-"""safety-api: the node's FastAPI service. Routes land per prompt (N2 scan, N3 screen)."""
+"""safety-api: the node's FastAPI service. Routes land per prompt (N2 scan, N3 screen and remux)."""
 
 import hashlib
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, BinaryIO
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image
+from starlette.types import Receive, Scope, Send
 
-from app import auth, clamd, screen
+from app import auth, clamd, remux, screen
 from app.errors import error
 
 app = FastAPI(title="projective-safety", docs_url=None, redoc_url=None, openapi_url=None)
@@ -110,9 +113,12 @@ def _screen_upload(
     budget_s: float,
     thresholds: str | None,
     recognizers: str | None,
+    return_frames: str | None = None,
 ) -> dict | JSONResponse:
     if upload is None or purpose not in _PURPOSES:
         return error(400, "invalid_request", f"Send the `{kind}` file and a `purpose` ({', '.join(_PURPOSES)}).")
+    if return_frames not in (None, screen.RETURN_FRAMES):
+        return error(400, "invalid_request", f"`return_frames` takes `{screen.RETURN_FRAMES}` only.")
     if upload.size is not None and upload.size > MAX_UPLOAD_BYTES:
         return error(413, "payload_too_large", "The upload exceeds the screening limit.")
     try:
@@ -121,7 +127,11 @@ def _screen_upload(
         return error(400, "invalid_request", str(invalid))
     rid, started = _request_id(request), time.perf_counter()
     try:
-        result = screen.screen(frames_of(upload.file), started + budget_s, limits, adhoc)
+        frames = frames_of(upload.file)
+        result = screen.screen(frames, started + budget_s, limits, adhoc)
+        if return_frames:
+            result["frames"] = screen.encode_frames(frames)
+        del frames
         result |= {"version": screen.versions(), "ms": _ms(started)}
     except screen.Refused as refused:
         log.warning("screen_%s request_id=%s verdict=refused status=%d ms=%d", kind, rid, refused.args[0], _ms(started))
@@ -155,7 +165,67 @@ def screen_video(
     purpose: Annotated[str, Form()] = "",
     moderation_image_thresholds: Annotated[str | None, Form()] = None,
     ad_hoc_recognizers: Annotated[str | None, Form()] = None,
+    return_frames: Annotated[str | None, Form()] = None,
 ) -> dict | JSONResponse:
     return _screen_upload(
-        "video", request, video, purpose, screen.sample_frames, 100, moderation_image_thresholds, ad_hoc_recognizers
+        "video",
+        request,
+        video,
+        purpose,
+        screen.sample_frames,
+        100,
+        moderation_image_thresholds,
+        ad_hoc_recognizers,
+        return_frames,
+    )
+
+
+class _RemuxedFile(FileResponse):
+    """The remuxed file, whose temporary directory goes once the body is sent, or once sending fails.
+
+    Starlette runs a response's background task only after a clean send, so the removal sits in a `finally`:
+    a client that drops mid-body must not leave 64 MiB on tmpfs.
+    """
+
+    def __init__(self, path: Path, workdir: Path, **kwargs) -> None:
+        super().__init__(path, **kwargs)
+        self.workdir = workdir
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            shutil.rmtree(self.workdir, ignore_errors=True)  # two files on tmpfs: no thread needed
+
+
+# The remux answers with the file itself (contract `/remux/video`), not the verdict envelope. Its budget sits
+# inside the gateway's 110 s; the temporary directory is removed once the response has been sent.
+@app.post("/remux/video", response_model=None)
+def remux_video(
+    request: Request,
+    video: Annotated[UploadFile | None, File()] = None,
+    purpose: Annotated[str, Form()] = "",
+) -> _RemuxedFile | JSONResponse:
+    if video is None or purpose not in _PURPOSES:
+        return error(400, "invalid_request", f"Send the `video` file and a `purpose` ({', '.join(_PURPOSES)}).")
+    if video.size is not None and video.size > MAX_UPLOAD_BYTES:
+        return error(413, "payload_too_large", "The upload exceeds the remux limit.")
+    rid, started = _request_id(request), time.perf_counter()
+    try:
+        out = remux.remux(video.file, started + 100)
+    except screen.Refused as refused:
+        log.warning("remux request_id=%s outcome=refused status=%d ms=%d", rid, refused.args[0], _ms(started))
+        return error(*refused.args)
+    ms = _ms(started)
+    log.info("remux request_id=%s outcome=ok ms=%d ffmpeg=%s", rid, ms, out.version)
+    return _RemuxedFile(
+        out.path,
+        out.workdir,
+        media_type=out.content_type,
+        headers={
+            "X-Content-SHA256": out.sha256,
+            "X-Request-Id": rid,
+            "X-Remux-Version": out.version,
+            "X-Remux-Ms": str(ms),
+        },
     )
