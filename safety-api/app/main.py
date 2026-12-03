@@ -157,7 +157,8 @@ async def _scan(request: Request, limit: int, timeout: float, kind: str) -> dict
     }
 
 
-_PURPOSES = ("avatar", "showcase", "catalogue", "public_asset")
+# `message`: an attachment on a first-contact message, screened before it is delivered (Projective #684).
+_PURPOSES = ("avatar", "showcase", "catalogue", "public_asset", "message")
 
 
 def _screen_upload(

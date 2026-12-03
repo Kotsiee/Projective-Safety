@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: projective-safety
-  version: 0.3.0
+  version: 0.4.0
   description: |
     The private content-safety node for Projective (EPI §6). Every route sits behind the Caddy
     gateway on the private link. Nothing the node receives is kept after it answers, and no
@@ -551,7 +551,8 @@ components:
 
     Purpose:
       type: string
-      enum: [avatar, showcase, catalogue, public_asset]
+      description: What the screen is for. `message` is an attachment on a first-contact message (Projective #684).
+      enum: [avatar, showcase, catalogue, public_asset, message]
 
     VerdictEnvelope:
       type: object
